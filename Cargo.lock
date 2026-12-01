@@ -1354,8 +1354,8 @@ dependencies = [
 
 [[package]]
 name = "mimalloc"
-version = "3.7.1"
-source = "git+https://github.com/microsoft/mimalloc?rev=bc44251a1198409399bca17e319914795e8903d1#bc44251a1198409399bca17e319914795e8903d1"
+version = "3.7.2"
+source = "git+https://github.com/microsoft/mimalloc?rev=a959ed113802407dfc01bc6a53a5a60fc6ec6f54#a959ed113802407dfc01bc6a53a5a60fc6ec6f54"
 dependencies = [
  "mimalloc-sys",
  "rustversion",
@@ -1363,8 +1363,8 @@ dependencies = [
 
 [[package]]
 name = "mimalloc-sys"
-version = "3.7.1"
-source = "git+https://github.com/microsoft/mimalloc?rev=bc44251a1198409399bca17e319914795e8903d1#bc44251a1198409399bca17e319914795e8903d1"
+version = "3.7.2"
+source = "git+https://github.com/microsoft/mimalloc?rev=a959ed113802407dfc01bc6a53a5a60fc6ec6f54#a959ed113802407dfc01bc6a53a5a60fc6ec6f54"
 dependencies = [
  "cc",
  "rustversion",

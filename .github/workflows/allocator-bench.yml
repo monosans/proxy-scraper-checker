@@ -78,7 +78,7 @@ jobs:
         run: ./.github/scripts/allocator_bench_windows.ps1
       # The same cargo-zigbuild and zig as the release builds in ci.yml.
       - if: ${{ matrix.cell.wrapper == 'xenial' }}
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - if: ${{ matrix.cell.wrapper == 'xenial' }}

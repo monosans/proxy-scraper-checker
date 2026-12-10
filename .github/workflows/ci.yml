@@ -608,11 +608,15 @@ jobs:
           - id: default
             runner: ubuntu-26.04
             features: ""
-          # mimalloc ships in no build, so this is the only job that compiles
-          # it, and its digest updates automerge on the strength of it.
+          # mimalloc only ships on Windows arm64, which no test job runs, so
+          # this is the job its digest updates automerge on the strength of.
+          # Without the default features, like every allocator feature: next
+          # to auto-allocator's own declaration of mimalloc cargo refuses the
+          # crate under two names.
           - id: mimalloc
             runner: ubuntu-26.04
             features: mimalloc_override
+            no-default-features: true
           - id: macos
             runner: macos-26
             features: tui
@@ -630,7 +634,8 @@ jobs:
           toolchain: beta
           cache-key: test-${{ matrix.id }}
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo +beta test --features "${FEATURES}" --locked
+      - run: cargo +beta test ${NO_DEFAULT_FEATURES:+--no-default-features} --features "${FEATURES}" --locked
         shell: bash
         env:
           FEATURES: ${{ matrix.features }}
+          NO_DEFAULT_FEATURES: ${{ matrix.no-default-features }}

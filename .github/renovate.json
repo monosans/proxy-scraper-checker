@@ -45,6 +45,11 @@
       "matchPackageNames": ["oxfmt", "oxc-project/mirrors-oxfmt"],
       "groupName": "oxfmt"
     },
+    {
+      "description": "tikv-jemallocator is declared twice, once renamed to tikv-jemallocator-auto, and Renovate opens a branch per name. Both must stay one version, so they go in one pull request",
+      "matchPackageNames": ["tikv-jemallocator"],
+      "groupName": "tikv-jemallocator"
+    },
     { "matchCurrentVersion": "!/^0/", "matchUpdateTypes": ["minor"], "automerge": true },
     {
       "description": "Patch, digest, lock file and replacement updates merge themselves once CI passes. digest is the git rev of mimalloc, which the mimalloc test job builds",

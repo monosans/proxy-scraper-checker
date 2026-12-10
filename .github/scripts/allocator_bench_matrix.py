@@ -100,7 +100,7 @@ MT_ALLOCATORS = {"system", "auto"}
 # limit is set with mallopt, which overrides GLIBC_TUNABLES, so no variant can
 # undo it any more.
 #
-# Runs 48541662405 and later, after jemalloc 5.4 and mimalloc's THP fix:
+# Runs 48541662405 and 48549314133, after jemalloc 5.4 and mimalloc's THP fix:
 # - glibc's mmap threshold fixed at 128 KiB cut scrape 8-9% at no time cost and
 #   ships (src/main.rs). Disabling the tcache cost 9-26% CPU on check.
 # - mimalloc with MIMALLOC_PURGE_DELAY=0 beat the system heap on Windows arm64

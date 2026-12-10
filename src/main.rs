@@ -180,6 +180,43 @@ async fn download_ipdb(
     }
 }
 
+async fn save_and_summarize<T>(
+    config: &Arc<config::Config>,
+    found: &proxy::PerProxyType<usize>,
+    proxies: Vec<T>,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: &tokio::sync::mpsc::UnboundedSender<event::Event>,
+) -> Result<compact_str::CompactString>
+where
+    T: output::ProxyRecord,
+{
+    if proxies.is_empty() {
+        let summary = compact_str::CompactString::const_new(
+            "No proxies to save - previous results left untouched",
+        );
+        tracing::warn!("{summary}");
+        return Ok(summary);
+    }
+
+    // A stop during the save comes after everything was checked.
+    let stopped = token.is_cancelled();
+    drop(token);
+    let saved = output::count_by_protocol(&proxies);
+    #[cfg(feature = "tui")]
+    let saved_count = proxies.len();
+    #[cfg(feature = "tui")]
+    drop(tx.send(event::Event::App(event::AppEvent::Stage(event::Stage::Saving))));
+
+    let location = output::save_proxies(Arc::clone(config), proxies).await?;
+
+    #[cfg(feature = "tui")]
+    drop(tx.send(event::Event::App(event::AppEvent::Saved(saved_count))));
+
+    let summary = output::summary(config, found, &saved, &location, stopped);
+    tracing::info!("{summary}");
+    Ok(summary)
+}
+
 async fn main_task(
     config: Arc<config::Config>,
     token: tokio_util::sync::CancellationToken,
@@ -210,39 +247,35 @@ async fn main_task(
     let scraped = scraped?;
     let found = output::count_by_protocol(&scraped);
 
-    let proxies = checker::check_all(
-        Arc::clone(&config),
-        scraped,
-        token.clone(),
-        #[cfg(feature = "tui")]
-        tx.clone(),
-    )
-    .await?;
-
-    let summary = if proxies.is_empty() {
-        let summary = compact_str::CompactString::const_new(
-            "No proxies to save - previous results left untouched",
-        );
-        tracing::warn!("{summary}");
-        summary
+    let summary = if let Some(check_url) = config.checking.check_url.clone() {
+        let proxies = checker::check_all(
+            Arc::clone(&config),
+            check_url,
+            scraped,
+            token.clone(),
+            #[cfg(feature = "tui")]
+            tx.clone(),
+        )
+        .await?;
+        save_and_summarize(
+            &config,
+            &found,
+            proxies,
+            token,
+            #[cfg(feature = "tui")]
+            &tx,
+        )
+        .await?
     } else {
-        // A stop during the save comes after everything was checked.
-        let stopped = token.is_cancelled();
-        drop(token);
-        let saved = output::count_by_protocol(&proxies);
-        #[cfg(feature = "tui")]
-        let saved_count = proxies.len();
-        #[cfg(feature = "tui")]
-        drop(tx.send(event::Event::App(event::AppEvent::Stage(event::Stage::Saving))));
-
-        let location = output::save_proxies(Arc::clone(&config), proxies).await?;
-
-        #[cfg(feature = "tui")]
-        drop(tx.send(event::Event::App(event::AppEvent::Saved(saved_count))));
-
-        let summary = output::summary(&config, &found, &saved, &location, stopped);
-        tracing::info!("{summary}");
-        summary
+        save_and_summarize(
+            &config,
+            &found,
+            scraped,
+            token,
+            #[cfg(feature = "tui")]
+            &tx,
+        )
+        .await?
     };
 
     tracing::info!("Thank you for using proxy-scraper-checker!");
@@ -650,6 +683,39 @@ mod tests {
         assert!(!events.iter().any(|event| matches!(event, Event::App(AppEvent::Saved(_)))));
         drop(events);
         assert!(!directory.join("proxies").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_check_url_every_proxy_found_is_saved_unchecked() {
+        let directory = temp_directory("unchecked");
+        let source = directory.join("proxies.txt");
+        // Nothing listens there, so this proxy would fail a check.
+        std::fs::write(&source, "127.0.0.1:9").unwrap();
+        let mut config = test_config(move |raw| {
+            raw.checking.check_url = None;
+            raw.scraping.http.enabled = true;
+            raw.scraping.http.urls = vec![SourceConfig::Simple(source.to_str().unwrap().into())];
+            raw.scraping.socks4.enabled = false;
+            raw.scraping.socks5.enabled = false;
+        })
+        .await;
+        config.output.path.clone_from(&directory);
+
+        let tx = unbounded_channel().0;
+        let summary = main_task(Arc::new(config), CancellationToken::new(), tx).await.unwrap();
+
+        assert!(summary.starts_with("Saved 1 proxy to "), "{summary}");
+        drop(summary);
+        assert_eq!(
+            std::fs::read_to_string(directory.join("proxies/all.txt")).unwrap(),
+            "http://127.0.0.1:9"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(directory.join("proxies.json")).unwrap())
+                .unwrap();
+        assert!(json.pointer("/0/timeout").unwrap().is_null());
+        drop(json);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

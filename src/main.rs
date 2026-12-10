@@ -73,8 +73,9 @@ fn purge_mimalloc_at_once() {
 //
 // The mmap threshold otherwise grows with every large buffer freed, up to
 // 32 MiB, after which those buffers come from the heap and stay in it. Fixing
-// it at 128 KiB: 8-9% lower peak RSS on scrape, no change on the other
-// workloads or in time.
+// it: 9-12% lower peak RSS on scrape, no change on the other workloads or in
+// time. Every value from 16 KiB to 1 MiB saved the same, so it is glibc's own
+// starting value.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn tune_glibc_malloc() {
     // SAFETY: mallopt takes no pointers and only changes a malloc parameter.

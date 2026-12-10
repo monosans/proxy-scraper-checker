@@ -130,7 +130,7 @@ pub struct Proxy {
 
 // Every scraped proxy is held until the save, often hundreds of thousands of
 // them, so this size is most of the peak memory.
-const _: () = assert!(size_of::<Proxy>() <= 40);
+const _: () = assert!(size_of::<Proxy>() <= 40, "Proxy grew past 40 bytes");
 
 // Only working proxies carry what checking measured.
 pub struct CheckedProxy {
@@ -355,13 +355,13 @@ mod tests {
     #[tokio::test]
     async fn an_error_status_fails_the_check() {
         let (address, _) = serve(vec![FAILED_REPLY]).await;
-        assert!(check(address, |_| {}).await.is_err());
+        drop(check(address, |_| {}).await.unwrap_err());
     }
 
     #[tokio::test]
     async fn a_proxy_that_stalls_after_connecting_fails_the_check() {
         let (address, _held) = serve_then_stall(STALLED_REPLY).await;
-        assert!(check(address, |_| {}).await.is_err());
+        drop(check(address, |_| {}).await.unwrap_err());
     }
 
     #[tokio::test]

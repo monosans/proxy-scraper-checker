@@ -70,8 +70,10 @@ PLATFORMS = [
 # dependencies' allocations (here aws-lc-sys), never to Rust's.
 COMMON = ["system", "auto", "mimalloc", "mimalloc_override"]
 
-# jemalloc-sys shells out to `sh` and `mingw32-make` and has no gnu_target
-# mapping for aarch64-pc-windows-msvc, so it cannot be built on Windows at all.
+# Not on Windows: tikv-jemalloc-sys 0.8.0 builds jemalloc for windows-gnu only.
+# For x86_64-pc-windows-msvc it passes --host=x86_64-pc-win32, which the bundled
+# config.sub rejects, and aarch64-pc-windows-msvc configures as a pthread
+# target and stops at the missing pthread.h (tikv/jemallocator#173 is open).
 JEMALLOC = ["jemalloc", "jemalloc_override"]
 
 # The RSS side of the tokio-flavor question is already settled (multi_thread
@@ -97,6 +99,26 @@ MT_ALLOCATORS = {"system", "auto"}
 # (.cargo/config.toml), both in runs 45024444992 and 45026762281. glibc's arena
 # limit is set with mallopt, which overrides GLIBC_TUNABLES, so no variant can
 # undo it any more.
+#
+# The variants below are the next candidates. jemalloc 5.4 (tikv-jemallocator
+# 0.8) and mimalloc's THP fix (#1502) both landed after the last runs, so the
+# lean settings that won on macOS are tried wherever jemalloc runs, and
+# mimalloc gets an immediate purge on top of its THP switch. Both MALLOC_CONF
+# spellings are set because jemalloc reads the prefixed one when built prefixed
+# (Apple, Windows, and Linux without the override feature). On glibc the
+# tcache and the dynamic mmap threshold are what is left to try now that the
+# arena limit ships; tunables need glibc 2.26, so only the native runners get
+# them.
+JE_LEAN = (
+    "lean:MALLOC_CONF=narenas:1,cache_oblivious:false "
+    "_RJEM_MALLOC_CONF=narenas:1,cache_oblivious:false"
+)
+JE_NO_TCACHE = "no_tcache:MALLOC_CONF=tcache:false _RJEM_MALLOC_CONF=tcache:false"
+MI_NO_THP = "no_thp:MIMALLOC_ALLOW_THP=0"
+MI_PURGE0 = "purge0:MIMALLOC_PURGE_DELAY=0"
+MI_LEAN = "lean:MIMALLOC_ALLOW_THP=0 MIMALLOC_PURGE_DELAY=0"
+GLIBC_NO_TCACHE = "no_tcache:GLIBC_TUNABLES=glibc.malloc.tcache_count=0"
+GLIBC_MMAP128K = "mmap128k:GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072"
 
 
 # Between-job reproducibility is allocator-dependent, and the auto-vs-system
@@ -129,11 +151,18 @@ NOISE_DUPES = [
 DUP_SUFFIX = "_dup"
 
 
-def alloc_envs(family: str, allocator: str) -> str:
+def alloc_envs(family: str, wrapper: str, allocator: str) -> str:
     allocator = allocator.removesuffix(DUP_SUFFIX)
     variants = ["default"]
-    if allocator.startswith("mimalloc") and family == "linux":
-        variants.append("no_thp:MIMALLOC_ALLOW_THP=0")
+    if allocator.startswith("mimalloc"):
+        variants += [MI_NO_THP, MI_PURGE0, MI_LEAN] if family == "linux" else [MI_PURGE0]
+    if allocator.startswith("jemalloc"):
+        # macOS builds jemalloc with the lean settings already.
+        variants.append(JE_NO_TCACHE if family == "macos" else JE_LEAN)
+    if allocator == "auto" and family == "macos":
+        variants.append(JE_NO_TCACHE)
+    if allocator == "system" and wrapper == "native" and family == "linux":
+        variants += [GLIBC_NO_TCACHE, GLIBC_MMAP128K]
     return ";".join(variants)
 
 
@@ -165,7 +194,7 @@ def main() -> None:
                         "wrapper": wrapper,
                         "allocator": allocator,
                         "mt": str(mt).lower(),
-                        "alloc_envs": alloc_envs(family, allocator),
+                        "alloc_envs": alloc_envs(family, wrapper, allocator),
                     }
                 )
 

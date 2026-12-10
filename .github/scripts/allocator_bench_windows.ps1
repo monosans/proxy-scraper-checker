@@ -187,21 +187,22 @@ function Start-TlsServer {
 # Workloads and tuning variants are loops inside the job, not matrix axes:
 # neither needs a rebuild, and the build is what costs minutes.
 #
-# allocator_bench_unix.sh interleaves the tuning variants across repetitions so
-# that drift in the machine cannot land on whichever variant ran last. This
-# script deliberately does not: allocator_bench_matrix.py only ever emits the
-# variants for Linux allocators, so every Windows cell has exactly one
-# ("default") and the interleaving would be a no-op.
+# Repetitions outside, tuning variants inside, as in allocator_bench_unix.sh:
+# drift in the machine then spreads evenly over the variants instead of landing
+# entirely on whichever one ran last.
 foreach ($workload in $workloads) {
   if ($workload -eq 'tls' -and -not (Start-TlsServer)) { continue }
 
+  $cellRows = @{}
   foreach ($allocEnv in $allocEnvs) {
-    $allocEnvName = $allocEnv.Split(':')[0]
-    $cellId = "$platform|$allocator|mt=$mt|$workload|$allocEnvName"
-    Write-Host "--- $cellId ---"
-    $rows = @()
+    $cellRows[$allocEnv.Split(':')[0]] = [System.Collections.Generic.List[object]]::new()
+  }
 
-    for ($i = 1; $i -le ($warmups + $reps); $i++) {
+  for ($i = 1; $i -le ($warmups + $reps); $i++) {
+    foreach ($allocEnv in $allocEnvs) {
+      $allocEnvName = $allocEnv.Split(':')[0]
+      $cellId = "$platform|$allocator|mt=$mt|$workload|$allocEnvName"
+      if ($i -eq 1) { Write-Host "--- $cellId ---" }
       $psi = New-Object System.Diagnostics.ProcessStartInfo
       $psi.FileName = $exe
       $psi.UseShellExecute = $false
@@ -322,11 +323,17 @@ foreach ($workload in $workloads) {
         $mem.PageFaultCount, 'win_total', $exitCode, $checked, $outN, $exeSha,
         'n/a', 4) -join "`t"
       Add-Content -Path $results -Value $row -Encoding utf8
-      $rows += [pscustomobject]@{
+      $cellRows[$allocEnvName].Add([pscustomobject]@{
         wall = $wallMs; cpu = $userMs + $sysMs
         rss  = $peakRssKb; commit = $peakCommitKb
-      }
+      })
     }
+  }
+
+  foreach ($allocEnv in $allocEnvs) {
+    $allocEnvName = $allocEnv.Split(':')[0]
+    $cellId = "$platform|$allocator|mt=$mt|$workload|$allocEnvName"
+    $rows = $cellRows[$allocEnvName]
 
     # Median rather than mean, MAD rather than stddev: with 5 reps a single
     # descheduled run would drag a mean far enough to invent a difference.

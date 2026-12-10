@@ -74,7 +74,7 @@ rustls = { version = "=0.23.48", default-features = false, features = [
   "tls12",
 ] }
 serde = "=1.0.229"
-serde_json = "=1.0.154"
+serde_json = "=1.0.156"
 tikv-jemallocator = { version = "=0.7.0", default-features = false, optional = true }
 tokio = { version = "=1.54.1", features = [
   "fs",

@@ -107,14 +107,14 @@ tokio = { version = "=1.54.1", features = ["test-util"] }
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "=0.2.191"
 
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+mimalloc-auto = { package = "mimalloc", git = "https://github.com/microsoft/mimalloc", rev = "a959ed113802407dfc01bc6a53a5a60fc6ec6f54", optional = true }
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rustls-platform-verifier = "=0.7.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 webpki-roots = "=1.0.12"
-
-[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
-mimalloc-auto = { package = "mimalloc", git = "https://github.com/microsoft/mimalloc", rev = "a959ed113802407dfc01bc6a53a5a60fc6ec6f54", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tikv-jemallocator-auto = { package = "tikv-jemallocator", version = "=0.8.0", default-features = false, features = [

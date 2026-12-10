@@ -53,11 +53,11 @@ PLATFORMS = [
 # `auto` is the shipped default feature set, so leaving it out would mean never
 # measuring the configuration users actually get.
 #
-# It is knowingly a duplicate: `auto-allocator` only wires an allocator for
-# target_os macos (tikv-jemallocator-auto, the same package and features as
-# `jemalloc_override`), and the matching #[global_allocator] in src/main.rs is
-# gated the same way. Off macOS `auto` is therefore the same program as
-# `system`. It is kept anyway, for a reason: every "vs system" delta
+# It is knowingly a duplicate: `auto-allocator` only wires an allocator on
+# macOS (tikv-jemallocator-auto, the same package and features as
+# `jemalloc_override`) and on Windows arm64 (mimalloc with an immediate purge),
+# and the matching #[global_allocator] in src/main.rs is gated the same way.
+# Everywhere else `auto` is therefore the same program as `system`. It is kept anyway, for a reason: every "vs system" delta
 # in the report compares two jobs on two different runner VMs, while the MAD
 # that sets the noise floor comes from reps inside one job on one machine. The
 # auto-vs-system spread on those platforms is therefore a direct measurement of
@@ -100,25 +100,16 @@ MT_ALLOCATORS = {"system", "auto"}
 # limit is set with mallopt, which overrides GLIBC_TUNABLES, so no variant can
 # undo it any more.
 #
-# The variants below are the next candidates. jemalloc 5.4 (tikv-jemallocator
-# 0.8) and mimalloc's THP fix (#1502) both landed after the last runs, so the
-# lean settings that won on macOS are tried wherever jemalloc runs, and
-# mimalloc gets an immediate purge on top of its THP switch. Both MALLOC_CONF
-# spellings are set because jemalloc reads the prefixed one when built prefixed
-# (Apple, Windows, and Linux without the override feature). On glibc the
-# tcache and the dynamic mmap threshold are what is left to try now that the
-# arena limit ships; tunables need glibc 2.26, so only the native runners get
-# them.
-JE_LEAN = (
-    "lean:MALLOC_CONF=narenas:1,cache_oblivious:false "
-    "_RJEM_MALLOC_CONF=narenas:1,cache_oblivious:false"
-)
-JE_NO_TCACHE = "no_tcache:MALLOC_CONF=tcache:false _RJEM_MALLOC_CONF=tcache:false"
-MI_NO_THP = "no_thp:MIMALLOC_ALLOW_THP=0"
-MI_PURGE0 = "purge0:MIMALLOC_PURGE_DELAY=0"
-MI_LEAN = "lean:MIMALLOC_ALLOW_THP=0 MIMALLOC_PURGE_DELAY=0"
-GLIBC_NO_TCACHE = "no_tcache:GLIBC_TUNABLES=glibc.malloc.tcache_count=0"
-GLIBC_MMAP128K = "mmap128k:GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072"
+# Runs 48541662405 and later, after jemalloc 5.4 and mimalloc's THP fix:
+# - glibc's mmap threshold fixed at 128 KiB cut scrape 8-9% at no time cost and
+#   ships (src/main.rs). Disabling the tcache cost 9-26% CPU on check.
+# - mimalloc with MIMALLOC_PURGE_DELAY=0 beat the system heap on Windows arm64
+#   (check -6%, tls -13%, scrape +3%) and ships there through auto-allocator.
+#   Purging at once and turning THP off cut mimalloc's own peak 13-36%
+#   elsewhere, but it still stayed above the system allocator.
+# - jemalloc with narenas:1,cache_oblivious:false beat glibc on scrape (-7%)
+#   and lost on check (+10-17%). tcache:false on macOS saved 1-5% for up to 16%
+#   more CPU on check.
 
 
 # Between-job reproducibility is allocator-dependent, and the auto-vs-system
@@ -147,23 +138,10 @@ NOISE_DUPES = [
     # there, so the override variant already has a second job to compare with.
     ("macos-26", "jemalloc"),
     ("macos-26-intel", "jemalloc"),
+    # The shipped mimalloc on Windows arm64 rests on a 6-13% margin.
+    ("windows-11-vs2026-arm", "auto"),
 ]
 DUP_SUFFIX = "_dup"
-
-
-def alloc_envs(family: str, wrapper: str, allocator: str) -> str:
-    allocator = allocator.removesuffix(DUP_SUFFIX)
-    variants = ["default"]
-    if allocator.startswith("mimalloc"):
-        variants += [MI_NO_THP, MI_PURGE0, MI_LEAN] if family == "linux" else [MI_PURGE0]
-    if allocator.startswith("jemalloc"):
-        # macOS builds jemalloc with the lean settings already.
-        variants.append(JE_NO_TCACHE if family == "macos" else JE_LEAN)
-    if allocator == "auto" and family == "macos":
-        variants.append(JE_NO_TCACHE)
-    if allocator == "system" and wrapper == "native" and family == "linux":
-        variants += [GLIBC_NO_TCACHE, GLIBC_MMAP128K]
-    return ";".join(variants)
 
 
 def main() -> None:
@@ -194,7 +172,7 @@ def main() -> None:
                         "wrapper": wrapper,
                         "allocator": allocator,
                         "mt": str(mt).lower(),
-                        "alloc_envs": alloc_envs(family, wrapper, allocator),
+                        "alloc_envs": "default",
                     }
                 )
 

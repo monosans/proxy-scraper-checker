@@ -50,6 +50,11 @@
       "matchPackageNames": ["tikv-jemallocator"],
       "groupName": "tikv-jemallocator"
     },
+    {
+      "description": "The same for mimalloc once it is declared under a second name. A git dependency's packageName is its URL, not the crate name",
+      "matchPackageNames": ["https://github.com/microsoft/mimalloc"],
+      "groupName": "mimalloc"
+    },
     { "matchCurrentVersion": "!/^0/", "matchUpdateTypes": ["minor"], "automerge": true },
     {
       "description": "Patch, digest, lock file and replacement updates merge themselves once CI passes. digest is the git rev of mimalloc, which the mimalloc test job builds",

@@ -39,28 +39,51 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // auto-allocator replaces the system allocator only where that measurably
-// wins, and the replacement also takes over malloc for the C dependencies
-// (aws-lc). On glibc, musl and Windows the system allocator had the lowest peak
-// RSS and mimalloc/jemalloc saved no significant CPU. On musl mimalloc v3 cost
-// 40-77% more peak RSS than mallocng (17-50% with MIMALLOC_ALLOW_THP=0) and
-// jemalloc 7-17%. FreeBSD and NetBSD ship jemalloc as their libc allocator
-// already, and Android ships Scudo (jemalloc on low-memory devices).
+// lowers peak RSS. On glibc, musl and x86_64 Windows the system allocator had
+// the lowest peak RSS, also against jemalloc and mimalloc tuned for memory, and
+// neither saved significant CPU. FreeBSD and NetBSD ship jemalloc as their libc
+// allocator already, and Android ships Scudo (jemalloc on low-memory devices).
 
-// macOS: 12-58% lower peak RSS than libmalloc.
+// macOS: 12-58% lower peak RSS than libmalloc, and the override also takes over
+// malloc for the C dependencies (aws-lc).
 #[cfg(all(feature = "auto-allocator", target_os = "macos"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator_auto::Jemalloc = tikv_jemallocator_auto::Jemalloc;
+
+// Windows on arm64: mimalloc with an immediate purge had 6-13% lower peak RSS
+// than the system heap on the check and tls workloads and 3% more on scrape.
+// aws-lc keeps the C runtime's malloc, since mimalloc can't override it there.
+#[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
+#[global_allocator]
+static GLOBAL: mimalloc_auto::MiMalloc = mimalloc_auto::MiMalloc;
+
+// mimalloc returns freed memory to the OS after a second by default, about the
+// length of a run, so the peak kept everything freed before it: up to 23% more
+// peak RSS than purging at once, with no measurable time cost.
+#[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
+fn purge_mimalloc_at_once() {
+    mimalloc_auto::option_set(mimalloc_auto::sys::mi_option_purge_delay, 0);
+}
 
 // glibc gives threads that allocate an arena of their own, up to 8 per CPU, and
 // the blocking pool (fs, getaddrinfo) adds threads next to the runtime's one.
 // A single arena: 9-14% lower peak RSS on arm64 and 0-2% on x86_64 in
 // allocator-bench, with no measurable time cost. Not with tokio-multi-thread,
 // whose workers it slowed by up to 45%.
+//
+// The mmap threshold otherwise grows with every large buffer freed, up to
+// 32 MiB, after which those buffers come from the heap and stay in it. Fixing
+// it: 9-12% lower peak RSS on scrape, no change on the other workloads or in
+// time. Every value from 16 KiB to 1 MiB saved the same, so it is glibc's own
+// starting value.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn use_one_malloc_arena() {
+fn tune_glibc_malloc() {
+    // SAFETY: mallopt takes no pointers and only changes a malloc parameter.
+    // It returns 0 if glibc rejects it, which leaves the default.
+    #[expect(unsafe_code, reason = "mallopt is FFI, sound per the SAFETY note above")]
+    let _: libc::c_int = unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
     if !cfg!(feature = "tokio-multi-thread") {
-        // SAFETY: mallopt takes no pointers and only changes a malloc
-        // parameter. It returns 0 if glibc rejects it, which leaves the default.
+        // SAFETY: as above.
         #[expect(unsafe_code, reason = "mallopt is FFI, sound per the SAFETY note above")]
         let _: libc::c_int = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
     }
@@ -435,9 +458,11 @@ async fn run_without_tui(
 #[cfg_attr(feature = "tokio-multi-thread", tokio::main(flavor = "multi_thread"))]
 #[cfg_attr(not(feature = "tokio-multi-thread"), tokio::main(flavor = "current_thread"))]
 async fn main() -> Result<()> {
-    // First, so it applies before the blocking pool starts any thread.
+    // First, so they apply before the blocking pool starts any thread.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    use_one_malloc_arena();
+    tune_glibc_malloc();
+    #[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
+    purge_mimalloc_at_once();
 
     #[cfg(feature = "dhat")]
     let _profiler = dhat::Profiler::new_heap();

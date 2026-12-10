@@ -232,18 +232,9 @@ async fn scrape_one(
                     host: host_ip.to_compact_string(),
                     port,
                     auth: auth.clone(),
-                    timeout: None,
-                    exit_ip: None,
                 }));
             } else {
-                new_proxies.insert(Proxy {
-                    protocol,
-                    host: proxy_match.host.into(),
-                    port,
-                    auth,
-                    timeout: None,
-                    exit_ip: None,
-                });
+                new_proxies.insert(Proxy { protocol, host: proxy_match.host.into(), port, auth });
             }
 
             // Checked after inserting, so duplicates and CIDR ranges count as

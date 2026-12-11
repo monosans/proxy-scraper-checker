@@ -15,7 +15,7 @@ use serde::ser::SerializeSeq as _;
 use crate::{
     config::Config,
     ipdb,
-    proxy::{PerProxyType, Proxy, ProxyAuth, ProxyType, ProxyTypeSet},
+    proxy::{CheckedProxy, PerProxyType, Proxy, ProxyAuth, ProxyType, ProxyTypeSet},
     utils::{grouped, is_container, keep_both_errors, plural, pretty_error},
 };
 
@@ -23,14 +23,54 @@ type IpDb = maxminddb::Reader<maxminddb::Mmap>;
 
 const WRITE_BUFFER_BYTES: usize = 128 * 1024;
 
-fn compare_timeout(a: &Proxy, b: &Proxy) -> Ordering {
-    a.timeout
+// What saving needs from a proxy. Without checking the whole scraped set is
+// saved, and turning it into checked proxies would make every one bigger.
+pub trait ProxyRecord: Send + Sync + 'static {
+    fn proxy(&self) -> &Proxy;
+    fn latency(&self) -> Option<Duration>;
+    fn exit_ip(&self) -> Option<Ipv4Addr>;
+}
+
+impl ProxyRecord for Proxy {
+    fn proxy(&self) -> &Proxy {
+        self
+    }
+
+    fn latency(&self) -> Option<Duration> {
+        None
+    }
+
+    fn exit_ip(&self) -> Option<Ipv4Addr> {
+        None
+    }
+}
+
+impl ProxyRecord for CheckedProxy {
+    fn proxy(&self) -> &Proxy {
+        &self.proxy
+    }
+
+    fn latency(&self) -> Option<Duration> {
+        Some(self.latency)
+    }
+
+    fn exit_ip(&self) -> Option<Ipv4Addr> {
+        self.exit_ip
+    }
+}
+
+fn compare_timeout<T>(a: &T, b: &T) -> Ordering
+where
+    T: ProxyRecord,
+{
+    let (a_proxy, b_proxy) = (a.proxy(), b.proxy());
+    a.latency()
         .unwrap_or(Duration::MAX)
-        .cmp(&b.timeout.unwrap_or(Duration::MAX))
-        .then_with(move || a.protocol.cmp(&b.protocol))
-        .then_with(move || a.host.cmp(&b.host))
-        .then_with(move || a.port.cmp(&b.port))
-        .then_with(move || a.auth.cmp(&b.auth))
+        .cmp(&b.latency().unwrap_or(Duration::MAX))
+        .then_with(move || a_proxy.protocol.cmp(&b_proxy.protocol))
+        .then_with(move || a_proxy.host.cmp(&b_proxy.host))
+        .then_with(move || a_proxy.port.cmp(&b_proxy.port))
+        .then_with(move || a_proxy.auth.cmp(&b_proxy.auth))
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -89,20 +129,25 @@ struct ProxyJson<'a> {
     geolocation: Option<maxminddb::geoip2::City<'a>>,
 }
 
-struct ProxyListJson<'a> {
-    proxies: &'a [Proxy],
+struct ProxyListJson<'a, T> {
+    proxies: &'a [T],
     asn_db: Option<&'a IpDb>,
     geo_db: Option<&'a IpDb>,
 }
 
-impl serde::Serialize for ProxyListJson<'_> {
+impl<T> serde::Serialize for ProxyListJson<'_, T>
+where
+    T: ProxyRecord,
+{
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
         let mut seq = serializer.serialize_seq(Some(self.proxies.len()))?;
-        for proxy in self.proxies {
-            let exit_ip_addr = proxy.exit_ip.map(IpAddr::V4);
+        for record in self.proxies {
+            let proxy = record.proxy();
+            let exit_ip = record.exit_ip();
+            let exit_ip_addr = exit_ip.map(IpAddr::V4);
 
             let asn = self.asn_db.zip(exit_ip_addr).and_then(|(db, addr)| lookup(db, addr));
 
@@ -121,8 +166,8 @@ impl serde::Serialize for ProxyListJson<'_> {
                 password: proxy.auth.as_ref().map(|a| a.password.as_str()),
                 host: &proxy.host,
                 port: proxy.port,
-                timeout: proxy.timeout.map(|d| (d.as_secs_f64() * 100.0).round() / 100.0_f64),
-                exit_ip: proxy.exit_ip,
+                timeout: record.latency().map(|d| (d.as_secs_f64() * 100.0).round() / 100.0_f64),
+                exit_ip,
                 asn,
                 geolocation,
             })?;
@@ -151,7 +196,10 @@ fn tmp_path(path: &Path) -> PathBuf {
     with_suffix(path, ".tmp")
 }
 
-fn stage_json_file(path: &Path, pretty: bool, list: &ProxyListJson<'_>) -> crate::Result<()> {
+fn stage_json_file<T>(path: &Path, pretty: bool, list: &ProxyListJson<'_, T>) -> crate::Result<()>
+where
+    T: ProxyRecord,
+{
     let tmp = tmp_path(path);
     let file = std::fs::File::create(&tmp).wrap_err_with(|| {
         compact_str::format_compact!("failed to create file: {}", tmp.display())
@@ -344,12 +392,15 @@ async fn open_ipdb(db_type: ipdb::DbType, enabled: bool) -> Option<Arc<IpDb>> {
     }
 }
 
-#[expect(clippy::rc_buffer, reason = "Arc<[Proxy]> would copy every proxy out of the Vec")]
-async fn stage_json(
-    proxies: &Arc<Vec<Proxy>>,
+#[expect(clippy::rc_buffer, reason = "Arc<[T]> would copy every proxy out of the Vec")]
+async fn stage_json<T>(
+    proxies: &Arc<Vec<T>>,
     config: &Config,
     paths: &[(PathBuf, bool); 2],
-) -> crate::Result<()> {
+) -> crate::Result<()>
+where
+    T: ProxyRecord,
+{
     let (asn_db, geo_db) = tokio::join!(
         open_ipdb(ipdb::DbType::Asn, config.asn_enabled()),
         open_ipdb(ipdb::DbType::Geo, config.geolocation_enabled()),
@@ -377,12 +428,15 @@ async fn stage_json(
     Ok(())
 }
 
-#[expect(clippy::rc_buffer, reason = "Arc<[Proxy]> would copy every proxy out of the Vec")]
-async fn stage_txt(
-    proxies: Arc<Vec<Proxy>>,
+#[expect(clippy::rc_buffer, reason = "Arc<[T]> would copy every proxy out of the Vec")]
+async fn stage_txt<T>(
+    proxies: Arc<Vec<T>>,
     enabled_protocols: ProxyTypeSet,
     staging_path: PathBuf,
-) -> crate::Result<()> {
+) -> crate::Result<()>
+where
+    T: ProxyRecord,
+{
     remove_dir(&staging_path).await?;
     tokio::fs::create_dir_all(&staging_path).await.wrap_err_with(|| {
         compact_str::format_compact!("failed to create directory: {}", staging_path.display())
@@ -391,14 +445,19 @@ async fn stage_txt(
     tokio::task::spawn_blocking(move || {
         let mut buf = String::with_capacity(WRITE_BUFFER_BYTES);
 
-        write_proxy_list_to_file(&staging_path.join("all.txt"), proxies.iter(), true, &mut buf)?;
+        write_proxy_list_to_file(
+            &staging_path.join("all.txt"),
+            proxies.iter().map(ProxyRecord::proxy),
+            true,
+            &mut buf,
+        )?;
 
         for proto in enabled_protocols.iter() {
             let mut file_path = staging_path.join(proto.as_str_lowercase());
             file_path.set_extension("txt");
             write_proxy_list_to_file(
                 &file_path,
-                proxies.iter().filter(move |p| p.protocol == proto),
+                proxies.iter().map(ProxyRecord::proxy).filter(move |p| p.protocol == proto),
                 false,
                 &mut buf,
             )?;
@@ -410,14 +469,17 @@ async fn stage_txt(
 }
 
 // Returns where the proxies went, for the summary of the run.
-pub async fn save_proxies(
+pub async fn save_proxies<T>(
     config: Arc<Config>,
-    mut proxies: Vec<Proxy>,
-) -> crate::Result<CompactString> {
+    mut proxies: Vec<T>,
+) -> crate::Result<CompactString>
+where
+    T: ProxyRecord,
+{
     if config.output.sort_by_speed {
         proxies.sort_unstable_by(compare_timeout);
     } else {
-        proxies.sort_by_cached_key(natural_sort_key);
+        proxies.sort_by_cached_key(move |record| natural_sort_key(record.proxy()));
     }
     let proxies = Arc::new(proxies);
 
@@ -479,10 +541,13 @@ pub async fn save_proxies(
     })
 }
 
-pub fn count_by_protocol(proxies: &[Proxy]) -> PerProxyType<usize> {
+pub fn count_by_protocol<T>(proxies: &[T]) -> PerProxyType<usize>
+where
+    T: ProxyRecord,
+{
     let mut counts = PerProxyType::<usize>::default();
-    for proxy in proxies {
-        let count = counts.get_mut(proxy.protocol);
+    for record in proxies {
+        let count = counts.get_mut(record.proxy().protocol);
         *count = count.saturating_add(1);
     }
     counts
@@ -550,9 +615,9 @@ mod tests {
     use compact_str::CompactString;
 
     use super::{
-        Config, Proxy, ProxyAuth, ProxyListJson, ProxyType, WRITE_BUFFER_BYTES, commit_directory,
-        compare_timeout, count_by_protocol, lookup, natural_sort_key, save_proxies, summary,
-        write_proxy_list_to_file,
+        CheckedProxy, Config, Proxy, ProxyAuth, ProxyListJson, ProxyType, WRITE_BUFFER_BYTES,
+        commit_directory, compare_timeout, count_by_protocol, lookup, natural_sort_key,
+        save_proxies, summary, write_proxy_list_to_file,
     };
     use crate::{
         config::tests::{temp_directory, test_config},
@@ -560,19 +625,16 @@ mod tests {
         utils::tests::capture_logs,
     };
 
-    fn proxy(host: &str, port: u16, timeout: Option<Duration>) -> Proxy {
-        Proxy {
-            protocol: ProxyType::Http,
-            host: CompactString::new(host),
-            port,
-            auth: None,
-            timeout,
-            exit_ip: None,
-        }
+    fn proxy(host: &str, port: u16) -> Proxy {
+        Proxy { protocol: ProxyType::Http, host: CompactString::new(host), port, auth: None }
+    }
+
+    fn checked(proxy: Proxy, latency: Duration) -> CheckedProxy {
+        CheckedProxy { proxy, latency, exit_ip: None }
     }
 
     fn typed(protocol: ProxyType) -> Proxy {
-        Proxy { protocol, ..proxy("1.1.1.1", 80, None) }
+        Proxy { protocol, ..proxy("1.1.1.1", 80) }
     }
 
     #[tokio::test]
@@ -617,9 +679,9 @@ mod tests {
     fn addresses_sort_numerically_not_lexicographically() {
         assert_eq!(
             sorted_naturally(vec![
-                proxy("1.2.3.10", 80, None),
-                proxy("1.2.3.9", 8080, None),
-                proxy("1.2.3.9", 80, None),
+                proxy("1.2.3.10", 80),
+                proxy("1.2.3.9", 8080),
+                proxy("1.2.3.9", 80),
             ]),
             ["1.2.3.9:80", "1.2.3.9:8080", "1.2.3.10:80"]
         );
@@ -628,35 +690,28 @@ mod tests {
     #[test]
     fn hostnames_sort_after_addresses() {
         assert_eq!(
-            sorted_naturally(vec![
-                proxy("1proxy.example.com", 80, None),
-                proxy("255.255.255.255", 80, None),
-            ]),
+            sorted_naturally(vec![proxy("1proxy.example.com", 80), proxy("255.255.255.255", 80),]),
             ["255.255.255.255:80", "1proxy.example.com:80"]
         );
     }
 
     #[test]
-    fn speed_order_puts_unchecked_proxies_last() {
+    fn speed_order_puts_the_fastest_first() {
         let mut proxies = [
-            proxy("1.1.1.1", 80, None),
-            proxy("2.2.2.2", 80, Some(Duration::from_millis(900))),
-            proxy("3.3.3.3", 80, Some(Duration::from_millis(100))),
+            checked(proxy("1.1.1.1", 80), Duration::from_millis(1_500)),
+            checked(proxy("2.2.2.2", 80), Duration::from_millis(900)),
+            checked(proxy("3.3.3.3", 80), Duration::from_millis(100)),
         ];
         proxies.sort_unstable_by(compare_timeout);
 
-        let hosts: Vec<_> = proxies.iter().map(|p| p.host.as_str()).collect();
+        let hosts: Vec<_> = proxies.iter().map(|p| p.proxy.host.as_str()).collect();
         assert_eq!(hosts, ["3.3.3.3", "2.2.2.2", "1.1.1.1"]);
     }
 
+    // Unchecked proxies have no latency, so they all tie.
     #[test]
     fn speed_ties_are_broken_by_identity() {
-        let timeout = Some(Duration::from_secs(1));
-        let mut proxies = [
-            proxy("2.2.2.2", 80, timeout),
-            proxy("1.1.1.1", 8080, timeout),
-            proxy("1.1.1.1", 80, timeout),
-        ];
+        let mut proxies = [proxy("2.2.2.2", 80), proxy("1.1.1.1", 8080), proxy("1.1.1.1", 80)];
         proxies.sort_unstable_by(compare_timeout);
 
         let order: Vec<_> = proxies.iter().map(|p| p.to_compact_string(false)).collect();
@@ -665,27 +720,28 @@ mod tests {
 
     #[test]
     fn natural_order_breaks_ties_on_credentials() {
-        let mut with_auth = proxy("1.1.1.1", 80, None);
+        let mut with_auth = proxy("1.1.1.1", 80);
         with_auth.auth = Some(Box::new(ProxyAuth {
             username: CompactString::const_new("user"),
             password: CompactString::const_new("pass"),
         }));
 
         assert_eq!(
-            sorted_naturally(vec![with_auth, proxy("1.1.1.1", 80, None)]),
+            sorted_naturally(vec![with_auth, proxy("1.1.1.1", 80)]),
             ["1.1.1.1:80", "user:pass@1.1.1.1:80"]
         );
     }
 
     #[test]
     fn the_json_names_the_credentials_apart() {
-        let proxies = [Proxy {
+        let with_auth = Proxy {
             auth: Some(Box::new(ProxyAuth {
                 username: CompactString::const_new("user"),
                 password: CompactString::const_new("pass"),
             })),
-            ..proxy("1.1.1.1", 80, Some(Duration::from_millis(1_234)))
-        }];
+            ..proxy("1.1.1.1", 80)
+        };
+        let proxies = [checked(with_auth, Duration::from_millis(1_234))];
         let list = ProxyListJson { proxies: &proxies, asn_db: None, geo_db: None };
 
         let json = serde_json::to_value(&list).unwrap();
@@ -697,8 +753,7 @@ mod tests {
 
     #[test]
     fn without_the_databases_a_proxy_keeps_its_exit_ip() {
-        let proxies =
-            [Proxy { exit_ip: Some(Ipv4Addr::new(5, 6, 7, 8)), ..proxy("1.1.1.1", 80, None) }];
+        let proxies = exit_at(Ipv4Addr::new(5, 6, 7, 8));
         let list = ProxyListJson { proxies: &proxies, asn_db: None, geo_db: None };
 
         let json = serde_json::to_value(&list).unwrap();
@@ -730,7 +785,7 @@ mod tests {
         std::fs::write(directory.join("proxies.json"), "stale").unwrap();
 
         let config = unchecked_config(directory.clone()).await;
-        save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await.unwrap();
+        save_proxies(config, vec![proxy("1.1.1.1", 80)]).await.unwrap();
 
         assert!(!stale.exists());
         drop(stale);
@@ -747,6 +802,8 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(directory.join(name)).unwrap())
                     .unwrap();
             assert_eq!(json.pointer("/0/host").unwrap(), "1.1.1.1");
+            assert!(json.pointer("/0/timeout").unwrap().is_null());
+            assert!(json.pointer("/0/exit_ip").unwrap().is_null());
         }
 
         let leftovers = std::fs::read_dir(&directory)
@@ -776,7 +833,7 @@ mod tests {
             .unwrap();
 
         let config = unchecked_config(directory.clone()).await;
-        save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await.unwrap();
+        save_proxies(config, vec![proxy("1.1.1.1", 80)]).await.unwrap();
         drop(reader);
 
         assert!(std::fs::read_to_string(&path).unwrap().contains("1.1.1.1"));
@@ -805,7 +862,7 @@ mod tests {
             .unwrap();
 
         let config = unchecked_config(directory.clone()).await;
-        let result = save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await;
+        let result = save_proxies(config, vec![proxy("1.1.1.1", 80)]).await;
         drop(reader);
 
         drop(result.unwrap_err());
@@ -823,7 +880,7 @@ mod tests {
         std::fs::create_dir_all(directory.join("proxies.json/taken")).unwrap();
 
         let config = unchecked_config(directory.clone()).await;
-        let result = save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await;
+        let result = save_proxies(config, vec![proxy("1.1.1.1", 80)]).await;
 
         drop(result.unwrap_err());
         assert!(directory.join("proxies_pretty.json").is_file());
@@ -945,8 +1002,7 @@ mod tests {
         std::fs::create_dir_all(directory.join("proxies_pretty.json/taken")).unwrap();
 
         let config = unchecked_config(directory.clone()).await;
-        let error =
-            save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await.unwrap_err().to_string();
+        let error = save_proxies(config, vec![proxy("1.1.1.1", 80)]).await.unwrap_err().to_string();
 
         assert!(error.contains("proxies.json.tmp"), "{error}");
         assert!(error.contains("proxies_pretty.json.tmp"), "{error}");
@@ -978,14 +1034,14 @@ mod tests {
         drop(held);
 
         let config = unchecked_config(directory.clone()).await;
-        save_proxies(Arc::clone(&config), vec![proxy("1.1.1.1", 80, None)]).await.unwrap();
-        save_proxies(Arc::clone(&config), vec![proxy("2.2.2.2", 80, None)]).await.unwrap();
+        save_proxies(Arc::clone(&config), vec![proxy("1.1.1.1", 80)]).await.unwrap();
+        save_proxies(Arc::clone(&config), vec![proxy("2.2.2.2", 80)]).await.unwrap();
         assert_eq!(std::fs::read_to_string(proxies.join("all.txt")).unwrap(), "http://2.2.2.2:80");
         drop(proxies);
         assert_eq!(std::fs::read_dir(&previous).unwrap().count(), 1);
 
         drop(reader);
-        save_proxies(config, vec![proxy("3.3.3.3", 80, None)]).await.unwrap();
+        save_proxies(config, vec![proxy("3.3.3.3", 80)]).await.unwrap();
         assert!(!previous.exists());
         drop(previous);
 
@@ -1001,7 +1057,7 @@ mod tests {
         std::fs::create_dir_all(directory.join("proxies.json.tmp")).unwrap();
 
         let config = unchecked_config(directory.clone()).await;
-        let result = save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await;
+        let result = save_proxies(config, vec![proxy("1.1.1.1", 80)]).await;
 
         drop(result.unwrap_err());
         for path in ["proxies.json", "proxies/all.txt"] {
@@ -1022,26 +1078,26 @@ mod tests {
     }
 
     fn proxies_on_ports(count: u16) -> Vec<Proxy> {
-        (1..=count).map(|port| proxy("255.255.255.255", port, None)).collect()
+        (1..=count).map(|port| proxy("255.255.255.255", port)).collect()
     }
 
     #[test]
     fn speed_ties_end_on_the_credentials() {
-        let timeout = Some(Duration::from_secs(1));
-        let mut with_auth = proxy("1.1.1.1", 80, timeout);
+        let latency = Duration::from_secs(1);
+        let mut with_auth = proxy("1.1.1.1", 80);
         with_auth.auth = Some(Box::new(ProxyAuth {
             username: CompactString::const_new("user"),
             password: CompactString::const_new("pass"),
         }));
-        let mut proxies = [with_auth, proxy("1.1.1.1", 80, timeout)];
+        let mut proxies = [checked(with_auth, latency), checked(proxy("1.1.1.1", 80), latency)];
         proxies.sort_unstable_by(compare_timeout);
 
-        let order: Vec<_> = proxies.iter().map(|p| p.to_compact_string(false)).collect();
+        let order: Vec<_> = proxies.iter().map(|p| p.proxy.to_compact_string(false)).collect();
         assert_eq!(order, ["1.1.1.1:80", "user:pass@1.1.1.1:80"]);
     }
 
-    fn exit_at(exit_ip: Ipv4Addr) -> [Proxy; 1] {
-        [Proxy { exit_ip: Some(exit_ip), ..proxy("1.1.1.1", 80, None) }]
+    fn exit_at(exit_ip: Ipv4Addr) -> [CheckedProxy; 1] {
+        [CheckedProxy { exit_ip: Some(exit_ip), ..checked(proxy("1.1.1.1", 80), Duration::ZERO) }]
     }
 
     #[tokio::test]
@@ -1122,7 +1178,7 @@ mod tests {
         let directory = temp_directory("lists-only");
         let config = config_in(directory.clone(), |raw| raw.output.json.enabled = false).await;
 
-        save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await.unwrap();
+        save_proxies(config, vec![proxy("1.1.1.1", 80)]).await.unwrap();
 
         for (name, expected) in [
             ("all.txt", "http://1.1.1.1:80"),
@@ -1179,7 +1235,7 @@ mod tests {
         std::fs::write(directory.join("proxies.tmp"), "in the way").unwrap();
         let config = config_in(directory.clone(), |raw| raw.output.json.enabled = false).await;
 
-        let error = save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await.unwrap_err();
+        let error = save_proxies(config, vec![proxy("1.1.1.1", 80)]).await.unwrap_err();
 
         assert!(error.to_string().starts_with("failed to remove directory: "), "{error}");
         drop(error);
@@ -1328,7 +1384,7 @@ mod tests {
         let config = config_in(directory.clone(), |raw| raw.output.json.enabled = false).await;
         set_mode(&directory, 0o555);
 
-        let error = save_proxies(config, vec![proxy("1.1.1.1", 80, None)]).await.unwrap_err();
+        let error = save_proxies(config, vec![proxy("1.1.1.1", 80)]).await.unwrap_err();
 
         set_mode(&directory, 0o755);
         assert!(error.to_string().starts_with("failed to create directory: "), "{error}");

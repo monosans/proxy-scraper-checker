@@ -231,7 +231,7 @@ jobs:
       - if: ${{ matrix.builder == 'cross' }}
         run: cross +beta build --features tui --release --target "${RUST_TARGET}" --locked
       - if: ${{ matrix.builder == 'zigbuild' }}
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       # zig comes from its official PyPI package. cargo-zigbuild runs it as
@@ -556,7 +556,7 @@ jobs:
         with:
           toolchain: beta
           cache: false
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-about
           fallback: none
@@ -575,7 +575,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.15"
           enable-cache: false
@@ -608,11 +608,15 @@ jobs:
           - id: default
             runner: ubuntu-26.04
             features: ""
-          # mimalloc ships in no build, so this is the only job that compiles
-          # it, and its digest updates automerge on the strength of it.
+          # mimalloc only ships on Windows arm64, which no test job runs, so
+          # this is the job its digest updates automerge on the strength of.
+          # Without the default features, like every allocator feature: next
+          # to auto-allocator's own declaration of mimalloc cargo refuses the
+          # crate under two names.
           - id: mimalloc
             runner: ubuntu-26.04
             features: mimalloc_override
+            no-default-features: true
           - id: macos
             runner: macos-26
             features: tui
@@ -630,7 +634,8 @@ jobs:
           toolchain: beta
           cache-key: test-${{ matrix.id }}
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo +beta test --features "${FEATURES}" --locked
+      - run: cargo +beta test ${NO_DEFAULT_FEATURES:+--no-default-features} --features "${FEATURES}" --locked
         shell: bash
         env:
           FEATURES: ${{ matrix.features }}
+          NO_DEFAULT_FEATURES: ${{ matrix.no-default-features }}

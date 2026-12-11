@@ -39,28 +39,51 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // auto-allocator replaces the system allocator only where that measurably
-// wins, and the replacement also takes over malloc for the C dependencies
-// (aws-lc). On glibc, musl and Windows the system allocator had the lowest peak
-// RSS and mimalloc/jemalloc saved no significant CPU. On musl mimalloc v3 cost
-// 40-77% more peak RSS than mallocng (17-50% with MIMALLOC_ALLOW_THP=0) and
-// jemalloc 7-17%. FreeBSD and NetBSD ship jemalloc as their libc allocator
-// already, and Android ships Scudo (jemalloc on low-memory devices).
+// lowers peak RSS. On glibc, musl and x86_64 Windows the system allocator had
+// the lowest peak RSS, also against jemalloc and mimalloc tuned for memory, and
+// neither saved significant CPU. FreeBSD and NetBSD ship jemalloc as their libc
+// allocator already, and Android ships Scudo (jemalloc on low-memory devices).
 
-// macOS: 12-58% lower peak RSS than libmalloc.
+// macOS: 12-58% lower peak RSS than libmalloc, and the override also takes over
+// malloc for the C dependencies (aws-lc).
 #[cfg(all(feature = "auto-allocator", target_os = "macos"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator_auto::Jemalloc = tikv_jemallocator_auto::Jemalloc;
+
+// Windows on arm64: mimalloc with an immediate purge had 6-13% lower peak RSS
+// than the system heap on the check and tls workloads and 3% more on scrape.
+// aws-lc keeps the C runtime's malloc, since mimalloc can't override it there.
+#[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
+#[global_allocator]
+static GLOBAL: mimalloc_auto::MiMalloc = mimalloc_auto::MiMalloc;
+
+// mimalloc returns freed memory to the OS after a second by default, about the
+// length of a run, so the peak kept everything freed before it: up to 23% more
+// peak RSS than purging at once, with no measurable time cost.
+#[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
+fn purge_mimalloc_at_once() {
+    mimalloc_auto::option_set(mimalloc_auto::sys::mi_option_purge_delay, 0);
+}
 
 // glibc gives threads that allocate an arena of their own, up to 8 per CPU, and
 // the blocking pool (fs, getaddrinfo) adds threads next to the runtime's one.
 // A single arena: 9-14% lower peak RSS on arm64 and 0-2% on x86_64 in
 // allocator-bench, with no measurable time cost. Not with tokio-multi-thread,
 // whose workers it slowed by up to 45%.
+//
+// The mmap threshold otherwise grows with every large buffer freed, up to
+// 32 MiB, after which those buffers come from the heap and stay in it. Fixing
+// it: 9-12% lower peak RSS on scrape, no change on the other workloads or in
+// time. Every value from 16 KiB to 1 MiB saved the same, so it is glibc's own
+// starting value.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn use_one_malloc_arena() {
+fn tune_glibc_malloc() {
+    // SAFETY: mallopt takes no pointers and only changes a malloc parameter.
+    // It returns 0 if glibc rejects it, which leaves the default.
+    #[expect(unsafe_code, reason = "mallopt is FFI, sound per the SAFETY note above")]
+    let _: libc::c_int = unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
     if !cfg!(feature = "tokio-multi-thread") {
-        // SAFETY: mallopt takes no pointers and only changes a malloc
-        // parameter. It returns 0 if glibc rejects it, which leaves the default.
+        // SAFETY: as above.
         #[expect(unsafe_code, reason = "mallopt is FFI, sound per the SAFETY note above")]
         let _: libc::c_int = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
     }
@@ -157,6 +180,43 @@ async fn download_ipdb(
     }
 }
 
+async fn save_and_summarize<T>(
+    config: &Arc<config::Config>,
+    found: &proxy::PerProxyType<usize>,
+    proxies: Vec<T>,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: &tokio::sync::mpsc::UnboundedSender<event::Event>,
+) -> Result<compact_str::CompactString>
+where
+    T: output::ProxyRecord,
+{
+    if proxies.is_empty() {
+        let summary = compact_str::CompactString::const_new(
+            "No proxies to save - previous results left untouched",
+        );
+        tracing::warn!("{summary}");
+        return Ok(summary);
+    }
+
+    // A stop during the save comes after everything was checked.
+    let stopped = token.is_cancelled();
+    drop(token);
+    let saved = output::count_by_protocol(&proxies);
+    #[cfg(feature = "tui")]
+    let saved_count = proxies.len();
+    #[cfg(feature = "tui")]
+    drop(tx.send(event::Event::App(event::AppEvent::Stage(event::Stage::Saving))));
+
+    let location = output::save_proxies(Arc::clone(config), proxies).await?;
+
+    #[cfg(feature = "tui")]
+    drop(tx.send(event::Event::App(event::AppEvent::Saved(saved_count))));
+
+    let summary = output::summary(config, found, &saved, &location, stopped);
+    tracing::info!("{summary}");
+    Ok(summary)
+}
+
 async fn main_task(
     config: Arc<config::Config>,
     token: tokio_util::sync::CancellationToken,
@@ -187,39 +247,35 @@ async fn main_task(
     let scraped = scraped?;
     let found = output::count_by_protocol(&scraped);
 
-    let proxies = checker::check_all(
-        Arc::clone(&config),
-        scraped,
-        token.clone(),
-        #[cfg(feature = "tui")]
-        tx.clone(),
-    )
-    .await?;
-
-    let summary = if proxies.is_empty() {
-        let summary = compact_str::CompactString::const_new(
-            "No proxies to save - previous results left untouched",
-        );
-        tracing::warn!("{summary}");
-        summary
+    let summary = if let Some(check_url) = config.checking.check_url.clone() {
+        let proxies = checker::check_all(
+            Arc::clone(&config),
+            check_url,
+            scraped,
+            token.clone(),
+            #[cfg(feature = "tui")]
+            tx.clone(),
+        )
+        .await?;
+        save_and_summarize(
+            &config,
+            &found,
+            proxies,
+            token,
+            #[cfg(feature = "tui")]
+            &tx,
+        )
+        .await?
     } else {
-        // A stop during the save comes after everything was checked.
-        let stopped = token.is_cancelled();
-        drop(token);
-        let saved = output::count_by_protocol(&proxies);
-        #[cfg(feature = "tui")]
-        let saved_count = proxies.len();
-        #[cfg(feature = "tui")]
-        drop(tx.send(event::Event::App(event::AppEvent::Stage(event::Stage::Saving))));
-
-        let location = output::save_proxies(Arc::clone(&config), proxies).await?;
-
-        #[cfg(feature = "tui")]
-        drop(tx.send(event::Event::App(event::AppEvent::Saved(saved_count))));
-
-        let summary = output::summary(&config, &found, &saved, &location, stopped);
-        tracing::info!("{summary}");
-        summary
+        save_and_summarize(
+            &config,
+            &found,
+            scraped,
+            token,
+            #[cfg(feature = "tui")]
+            &tx,
+        )
+        .await?
     };
 
     tracing::info!("Thank you for using proxy-scraper-checker!");
@@ -435,9 +491,11 @@ async fn run_without_tui(
 #[cfg_attr(feature = "tokio-multi-thread", tokio::main(flavor = "multi_thread"))]
 #[cfg_attr(not(feature = "tokio-multi-thread"), tokio::main(flavor = "current_thread"))]
 async fn main() -> Result<()> {
-    // First, so it applies before the blocking pool starts any thread.
+    // First, so they apply before the blocking pool starts any thread.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    use_one_malloc_arena();
+    tune_glibc_malloc();
+    #[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
+    purge_mimalloc_at_once();
 
     #[cfg(feature = "dhat")]
     let _profiler = dhat::Profiler::new_heap();
@@ -625,6 +683,39 @@ mod tests {
         assert!(!events.iter().any(|event| matches!(event, Event::App(AppEvent::Saved(_)))));
         drop(events);
         assert!(!directory.join("proxies").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_check_url_every_proxy_found_is_saved_unchecked() {
+        let directory = temp_directory("unchecked");
+        let source = directory.join("proxies.txt");
+        // Nothing listens there, so this proxy would fail a check.
+        std::fs::write(&source, "127.0.0.1:9").unwrap();
+        let mut config = test_config(move |raw| {
+            raw.checking.check_url = None;
+            raw.scraping.http.enabled = true;
+            raw.scraping.http.urls = vec![SourceConfig::Simple(source.to_str().unwrap().into())];
+            raw.scraping.socks4.enabled = false;
+            raw.scraping.socks5.enabled = false;
+        })
+        .await;
+        config.output.path.clone_from(&directory);
+
+        let tx = unbounded_channel().0;
+        let summary = main_task(Arc::new(config), CancellationToken::new(), tx).await.unwrap();
+
+        assert!(summary.starts_with("Saved 1 proxy to "), "{summary}");
+        drop(summary);
+        assert_eq!(
+            std::fs::read_to_string(directory.join("proxies/all.txt")).unwrap(),
+            "http://127.0.0.1:9"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(directory.join("proxies.json")).unwrap())
+                .unwrap();
+        assert!(json.pointer("/0/timeout").unwrap().is_null());
+        drop(json);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

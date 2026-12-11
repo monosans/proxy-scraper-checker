@@ -15,7 +15,7 @@ use crate::event::{AppEvent, Event, Stage};
 use crate::{
     config::Config,
     http,
-    proxy::Proxy,
+    proxy::{CheckedProxy, Proxy},
     utils::{clock, grouped, plural, pretty_error},
 };
 
@@ -59,14 +59,11 @@ fn next_proxy(queue: &parking_lot::Mutex<Vec<Proxy>>) -> Option<Proxy> {
     proxy
 }
 
-async fn resolve_check_url(config: &Config) -> Vec<SocketAddr> {
-    let Some((host, port)) =
-        config.checking.check_url.as_ref().and_then(|url| {
-            Some((CompactString::new(url.host_str()?), url.port_or_known_default()?))
-        })
-    else {
+async fn resolve_check_url(check_url: &url::Url) -> Vec<SocketAddr> {
+    let (Some(host), Some(port)) = (check_url.host_str(), check_url.port_or_known_default()) else {
         return Vec::new();
     };
+    let host = CompactString::new(host);
 
     // Only SOCKS4 uses these, as it can't name a host, and it can't carry IPv6
     // either. Every other protocol leaves resolving to the proxy.
@@ -86,14 +83,11 @@ async fn resolve_check_url(config: &Config) -> Vec<SocketAddr> {
 )]
 pub async fn check_all(
     config: Arc<Config>,
+    check_url: url::Url,
     proxies: Vec<Proxy>,
     token: tokio_util::sync::CancellationToken,
     #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
-) -> crate::Result<Vec<Proxy>> {
-    if config.checking.check_url.is_none() {
-        return Ok(proxies);
-    }
-
+) -> crate::Result<Vec<CheckedProxy>> {
     let workers_count = config.checking.max_concurrent_checks.min(proxies.len());
     if workers_count == 0 {
         return Ok(Vec::new());
@@ -101,7 +95,7 @@ pub async fn check_all(
 
     let prepare = async {
         tokio::try_join!(
-            async { Ok(Arc::new(resolve_check_url(&config).await)) },
+            async { Ok(Arc::new(resolve_check_url(&check_url).await)) },
             http::build_rustls_config(http::TlsProfile::Checking),
         )
     };
@@ -130,12 +124,14 @@ pub async fn check_all(
     let total = proxies.len();
     let progress = Arc::new(Progress::default());
 
+    let check_url = Arc::new(check_url);
     let queue = Arc::new(parking_lot::Mutex::new(proxies));
     let checked_proxies = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
     let mut join_set = tokio::task::JoinSet::<()>::new();
     for _ in 0..workers_count {
         let progress = Arc::clone(&progress);
+        let check_url = Arc::clone(&check_url);
         let check_url_addrs = Arc::clone(&check_url_addrs);
         let checked_proxies = Arc::clone(&checked_proxies);
         let config = Arc::clone(&config);
@@ -147,24 +143,25 @@ pub async fn check_all(
         join_set.spawn(async move {
             let work = async {
                 loop {
-                    let Some(mut proxy) = next_proxy(&queue) else {
+                    let Some(proxy) = next_proxy(&queue) else {
                         break;
                     };
-                    let check_result =
-                        proxy.check(&config, &check_url_addrs, tls_backend.clone()).await;
+                    let check_result = proxy
+                        .check(&check_url, &config, &check_url_addrs, tls_backend.clone())
+                        .await;
                     progress.checked.fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "tui")]
                     drop(tx.send(Event::App(AppEvent::ProxyChecked(proxy.protocol))));
                     match check_result {
-                        Ok(()) => {
+                        Ok((latency, exit_ip)) => {
                             progress.working.fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "tui")]
                             drop(tx.send(Event::App(AppEvent::ProxyWorking {
                                 protocol: proxy.protocol,
                                 address: format_compact!("{}:{}", proxy.host, proxy.port),
-                                latency: proxy.timeout.unwrap_or_default(),
+                                latency,
                             })));
-                            checked_proxies.lock().push(proxy);
+                            checked_proxies.lock().push(CheckedProxy { proxy, latency, exit_ip });
                         }
                         Err(e) if tracing::event_enabled!(tracing::Level::DEBUG) => {
                             tracing::debug!(
@@ -186,6 +183,7 @@ pub async fn check_all(
         });
     }
 
+    drop(check_url);
     drop(check_url_addrs);
     drop(config);
     drop(queue);
@@ -250,7 +248,7 @@ mod tests {
     use crate::{
         config::{Config, tests::test_config},
         http::tests::{serve, serve_then_stall},
-        proxy::{Proxy, ProxyType},
+        proxy::{CheckedProxy, Proxy, ProxyType},
         raw_config::RawConfig,
         utils::tests::capture_logs,
     };
@@ -264,8 +262,6 @@ mod tests {
             host: address.ip().to_compact_string(),
             port: address.port(),
             auth: None,
-            timeout: None,
-            exit_ip: None,
         }
     }
 
@@ -287,11 +283,17 @@ mod tests {
     }
 
     // As when nobody reads the events.
-    async fn check(config: Config, proxies: Vec<Proxy>, token: CancellationToken) -> Vec<Proxy> {
+    async fn check(
+        config: Config,
+        proxies: Vec<Proxy>,
+        token: CancellationToken,
+    ) -> Vec<CheckedProxy> {
         #[cfg(feature = "tui")]
         let tx = tokio::sync::mpsc::unbounded_channel().0;
+        let check_url = config.checking.check_url.clone().unwrap();
         check_all(
             Arc::new(config),
+            check_url,
             proxies,
             token,
             #[cfg(feature = "tui")]
@@ -299,22 +301,6 @@ mod tests {
         )
         .await
         .unwrap()
-    }
-
-    fn endpoints(proxies: &[Proxy]) -> Vec<CompactString> {
-        proxies.iter().map(|proxy| proxy.to_compact_string(false)).collect()
-    }
-
-    #[tokio::test]
-    async fn without_a_check_url_every_proxy_is_kept_unchecked() {
-        let config = test_config(|raw| raw.checking.check_url = None).await;
-        let proxy = refusing_proxy().await;
-        let expected = endpoints(std::slice::from_ref(&proxy));
-
-        let proxies = check(config, vec![proxy], CancellationToken::new()).await;
-
-        assert_eq!(endpoints(&proxies), expected);
-        assert!(proxies.iter().all(|proxy| proxy.timeout.is_none()));
     }
 
     #[tokio::test]
@@ -343,14 +329,16 @@ mod tests {
         let (address, _) = serve(vec![EXIT_IP_REPLY]).await;
         let working = http_proxy(address);
         let refusing = refusing_proxy().await;
-        let expected = endpoints(std::slice::from_ref(&working));
+        let expected = working.to_compact_string(false);
         let failed = refusing.to_compact_string(true);
         let config = checking_config(|_| {}).await;
+        let check_url = config.checking.check_url.clone().unwrap();
         #[cfg(feature = "tui")]
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
         let proxies = check_all(
             Arc::new(config),
+            check_url,
             vec![working, refusing],
             CancellationToken::new(),
             #[cfg(feature = "tui")]
@@ -359,9 +347,11 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(endpoints(&proxies), expected);
+        let endpoints: Vec<_> =
+            proxies.iter().map(|checked| checked.proxy.to_compact_string(false)).collect();
+        assert_eq!(endpoints, [expected.as_str()]);
+        drop(endpoints);
         let proxy = proxies.first().unwrap();
-        assert!(proxy.timeout.is_some());
         assert_eq!(proxy.exit_ip, Some(Ipv4Addr::new(192, 0, 2, 1)));
         let text = logs.text();
         assert!(text.contains("Started checking 2 proxies"), "{text}");
@@ -385,14 +375,13 @@ mod tests {
                 .filter_map(|event| {
                     if let Event::App(AppEvent::ProxyWorking { protocol, address, latency }) = event
                     {
-                        Some((*protocol, address.as_str(), Some(*latency)))
+                        Some((*protocol, address.as_str(), *latency))
                     } else {
                         None
                     }
                 })
                 .collect();
-            let first = expected.first().map(CompactString::as_str).unwrap();
-            assert!(working == [(ProxyType::Http, first, proxy.timeout)]);
+            assert!(working == [(ProxyType::Http, expected.as_str(), proxy.latency)]);
         }
     }
 
@@ -424,11 +413,7 @@ mod tests {
     }
 
     async fn resolved(check_url: &str) -> Vec<SocketAddr> {
-        let config = test_config(move |raw| {
-            raw.checking.check_url = Some(check_url.parse().unwrap());
-        })
-        .await;
-        resolve_check_url(&config).await
+        resolve_check_url(&check_url.parse().unwrap()).await
     }
 
     #[tokio::test]
@@ -440,12 +425,6 @@ mod tests {
         assert_eq!(resolved("http://[::1]/").await.len(), 0);
     }
 
-    #[tokio::test]
-    async fn without_a_check_url_there_is_nothing_to_resolve() {
-        let config = test_config(|raw| raw.checking.check_url = None).await;
-        assert_eq!(resolve_check_url(&config).await, []);
-    }
-
     #[test]
     fn the_queue_releases_what_was_taken_from_it() {
         let proxies = (0_u16..1024)
@@ -454,8 +433,6 @@ mod tests {
                 host: CompactString::const_new("1.1.1.1"),
                 port,
                 auth: None,
-                timeout: None,
-                exit_ip: None,
             })
             .collect();
         let queue = parking_lot::Mutex::new(proxies);

@@ -126,7 +126,16 @@ pub struct Proxy {
     pub host: compact_str::CompactString,
     pub port: u16,
     pub auth: Option<Box<ProxyAuth>>,
-    pub timeout: Option<Duration>,
+}
+
+// Every scraped proxy is held until the save, often hundreds of thousands of
+// them, so this size is most of the peak memory.
+const _: () = assert!(size_of::<Proxy>() <= 40, "Proxy grew past 40 bytes");
+
+// Only working proxies carry what checking measured.
+pub struct CheckedProxy {
+    pub proxy: Proxy,
+    pub latency: Duration,
     pub exit_ip: Option<Ipv4Addr>,
 }
 
@@ -149,16 +158,14 @@ impl Proxy {
         }
     }
 
+    // Returns the latency and, if the output needs it, the exit IP.
     pub async fn check(
-        &mut self,
+        &self,
+        check_url: &url::Url,
         config: &Config,
         check_url_addrs: &[SocketAddr],
         tls_backend: rustls::ClientConfig,
-    ) -> reqwest::Result<()> {
-        let Some(check_url) = config.checking.check_url.clone() else {
-            return Ok(());
-        };
-
+    ) -> reqwest::Result<(Duration, Option<Ipv4Addr>)> {
         let force_remote_dns = check_url_addrs.is_empty();
 
         let mut builder = reqwest::ClientBuilder::new()
@@ -178,7 +185,7 @@ impl Proxy {
             builder = builder.resolve_to_addrs(host, check_url_addrs);
         }
 
-        let request = builder.build()?.get(check_url);
+        let request = builder.build()?.get(check_url.clone());
 
         let start = Instant::now();
         let mut response = request.send().await?.error_for_status()?;
@@ -193,12 +200,12 @@ impl Proxy {
                 }
             }
         }
-        self.timeout = Some(start.elapsed());
+        let latency = start.elapsed();
         drop(response);
 
-        self.exit_ip = body.and_then(|body| parse_exit_ip(&String::from_utf8_lossy(&body)));
+        let exit_ip = body.and_then(|body| parse_exit_ip(&String::from_utf8_lossy(&body)));
 
-        Ok(())
+        Ok((latency, exit_ip))
     }
 
     pub fn write_to(&self, buf: &mut String, include_protocol: bool) {
@@ -274,23 +281,24 @@ mod tests {
     async fn check(
         address: SocketAddr,
         edit: impl FnOnce(&mut RawConfig),
-    ) -> (reqwest::Result<()>, Proxy) {
+    ) -> reqwest::Result<(Duration, Option<Ipv4Addr>)> {
         let config = test_config(move |raw| {
-            raw.checking.check_url = Some("http://check.test/".parse().unwrap());
             raw.checking.timeout = Duration::from_millis(300);
             edit(raw);
         })
         .await;
-        let mut proxy = Proxy {
+        let proxy = Proxy {
             protocol: ProxyType::Http,
             host: address.ip().to_compact_string(),
             port: address.port(),
             auth: None,
-            timeout: None,
-            exit_ip: None,
         };
         let tls = build_rustls_config(TlsProfile::Checking).await.unwrap();
-        (proxy.check(&config, &[], tls).await, proxy)
+        proxy.check(&check_url(), &config, &[], tls).await
+    }
+
+    fn check_url() -> url::Url {
+        "http://check.test/".parse().unwrap()
     }
 
     fn proxy(auth: Option<ProxyAuth>) -> Proxy {
@@ -299,8 +307,6 @@ mod tests {
             host: CompactString::const_new("1.2.3.4"),
             port: 1080,
             auth: auth.map(Box::new),
-            timeout: None,
-            exit_ip: None,
         }
     }
 
@@ -312,21 +318,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_working_proxy_gets_its_time_and_exit_ip() {
+    async fn a_working_proxy_gets_its_exit_ip() {
         let (address, _) = serve(vec![EXIT_IP_REPLY]).await;
-        let (result, proxy) = check(address, |_| {}).await;
-        result.unwrap();
-        assert!(proxy.timeout.is_some());
-        assert_eq!(proxy.exit_ip, Some(Ipv4Addr::new(5, 6, 7, 8)));
+        let (_, exit_ip) = check(address, |_| {}).await.unwrap();
+        assert_eq!(exit_ip, Some(Ipv4Addr::new(5, 6, 7, 8)));
     }
 
     #[tokio::test]
     async fn without_json_output_the_body_is_only_read_through() {
         let (address, _) = serve(vec![EXIT_IP_REPLY]).await;
-        let (result, proxy) = check(address, |raw| raw.output.json.enabled = false).await;
-        result.unwrap();
-        assert!(proxy.timeout.is_some());
-        assert_eq!(proxy.exit_ip, None);
+        let (_, exit_ip) = check(address, |raw| raw.output.json.enabled = false).await.unwrap();
+        assert_eq!(exit_ip, None);
     }
 
     #[tokio::test]
@@ -345,64 +347,41 @@ mod tests {
             );
             drop(body);
             let (address, _) = serve(vec![reply.leak()]).await;
-            let (result, proxy) = check(address, |_| {}).await;
-            result.unwrap();
-            assert!(proxy.timeout.is_some());
-            assert_eq!(proxy.exit_ip, None);
+            let (_, exit_ip) = check(address, |_| {}).await.unwrap();
+            assert_eq!(exit_ip, None);
         }
     }
 
     #[tokio::test]
     async fn an_error_status_fails_the_check() {
         let (address, _) = serve(vec![FAILED_REPLY]).await;
-        let (result, proxy) = check(address, |_| {}).await;
-        assert!(result.is_err());
-        assert!(proxy.timeout.is_none());
+        drop(check(address, |_| {}).await.unwrap_err());
     }
 
     #[tokio::test]
     async fn a_proxy_that_stalls_after_connecting_fails_the_check() {
         let (address, _held) = serve_then_stall(STALLED_REPLY).await;
-        let (result, proxy) = check(address, |_| {}).await;
-        assert!(result.is_err());
-        assert!(proxy.timeout.is_none());
+        drop(check(address, |_| {}).await.unwrap_err());
     }
 
     #[tokio::test]
     async fn a_proxy_gets_its_credentials_and_only_the_check_url() {
         let (address, requests) = serve(vec![EXIT_IP_REPLY]).await;
-        let config = test_config(|raw| {
-            raw.checking.check_url = Some("http://check.test/".parse().unwrap());
-        })
-        .await;
-        let mut proxy = Proxy {
+        let config = test_config(|_| {}).await;
+        let proxy = Proxy {
             protocol: ProxyType::Http,
             host: address.ip().to_compact_string(),
             port: address.port(),
             auth: Some(Box::new(auth())),
-            timeout: None,
-            exit_ip: None,
         };
         let tls = build_rustls_config(TlsProfile::Checking).await.unwrap();
 
-        proxy.check(&config, &[], tls).await.unwrap();
+        proxy.check(&check_url(), &config, &[], tls).await.unwrap();
 
         let request = requests.lock().pop().unwrap().to_ascii_lowercase();
         assert!(request.starts_with("get http://check.test/ http/1.1\r\n"), "{request}");
         // user:pass
         assert!(request.contains("\r\nproxy-authorization: basic dxnlcjpwyxnz\r\n"), "{request}");
-    }
-
-    #[tokio::test]
-    async fn without_a_check_url_there_is_nothing_to_measure() {
-        let config = test_config(|raw| raw.checking.check_url = None).await;
-        let mut proxy = proxy(None);
-        let tls = build_rustls_config(TlsProfile::Checking).await.unwrap();
-
-        proxy.check(&config, &[], tls).await.unwrap();
-
-        assert!(proxy.timeout.is_none());
-        assert!(proxy.exit_ip.is_none());
     }
 
     #[test]
@@ -453,13 +432,9 @@ mod tests {
     }
 
     #[test]
-    fn deduplication_ignores_check_results() {
-        let mut measured = proxy(None);
-        measured.timeout = Some(Duration::from_secs(1));
-        measured.exit_ip = Some(Ipv4Addr::LOCALHOST);
-
+    fn deduplication_tells_credentials_apart() {
         let mut seen = crate::HashSet::default();
-        assert!(seen.insert(measured));
+        assert!(seen.insert(proxy(None)));
         assert!(!seen.insert(proxy(None)));
         assert!(seen.insert(proxy(Some(auth()))));
     }

@@ -25,26 +25,39 @@ from __future__ import annotations
 import json
 import os
 
-# (label, runner, alpine, os_family)
+# (label, runner, wrapper, os_family). The wrapper picks the workflow step:
+# `native` runs the bench script on the runner, `alpine` runs it in a musl
+# container, and `xenial` builds the release-style binary (glibc 2.17 through
+# cargo-zigbuild) on the runner and runs it in an Ubuntu 16.04 container.
+#
+# The xenial rows exist because the runners only show what the newest systems
+# do. musl is linked statically and macOS gets jemalloc, so neither depends on
+# the user's OS, but glibc is the user's own, and releases start on glibc 2.17.
+# 16.04 ships 2.23, which predates the malloc tcache (2.26), so it stands for
+# the old systems where glibc malloc is weakest. Run 45861740593 ranked them as
+# on 26.04: the system allocator had the lowest peak RSS, mimalloc cost 46-72%
+# more (17-34% without THP), and no time delta cleared the between-job noise.
 PLATFORMS = [
-    ("ubuntu-26.04", "ubuntu-26.04", False, "linux"),
-    ("ubuntu-26.04-arm", "ubuntu-26.04-arm", False, "linux"),
-    ("alpine", "ubuntu-26.04", True, "linux"),
-    ("alpine-arm", "ubuntu-26.04-arm", True, "linux"),
-    ("macos-26", "macos-26", False, "macos"),
-    ("macos-26-intel", "macos-26-intel", False, "macos"),
-    ("windows-2025", "windows-2025", False, "windows"),
-    ("windows-11-vs2026-arm", "windows-11-vs2026-arm", False, "windows"),
+    ("ubuntu-26.04", "ubuntu-26.04", "native", "linux"),
+    ("ubuntu-26.04-arm", "ubuntu-26.04-arm", "native", "linux"),
+    ("ubuntu-16.04", "ubuntu-26.04", "xenial", "linux"),
+    ("ubuntu-16.04-arm", "ubuntu-26.04-arm", "xenial", "linux"),
+    ("alpine", "ubuntu-26.04", "alpine", "linux"),
+    ("alpine-arm", "ubuntu-26.04-arm", "alpine", "linux"),
+    ("macos-26", "macos-26", "native", "macos"),
+    ("macos-26-intel", "macos-26-intel", "native", "macos"),
+    ("windows-2025", "windows-2025", "native", "windows"),
+    ("windows-11-vs2026-arm", "windows-11-vs2026-arm", "native", "windows"),
 ]
 
 # `auto` is the shipped default feature set, so leaving it out would mean never
 # measuring the configuration users actually get.
 #
-# It is knowingly a duplicate: `auto-allocator` only wires an allocator for
-# target_os macos (tikv-jemallocator-auto, the same package and features as
-# `jemalloc_override`), and the matching #[global_allocator] in src/main.rs is
-# gated the same way. Off macOS `auto` is therefore the same program as
-# `system`. It is kept anyway, for a reason: every "vs system" delta
+# It is knowingly a duplicate: `auto-allocator` only wires an allocator on
+# macOS (tikv-jemallocator-auto, the same package and features as
+# `jemalloc_override`) and on Windows arm64 (mimalloc with an immediate purge),
+# and the matching #[global_allocator] in src/main.rs is gated the same way.
+# Everywhere else `auto` is therefore the same program as `system`. It is kept anyway, for a reason: every "vs system" delta
 # in the report compares two jobs on two different runner VMs, while the MAD
 # that sets the noise floor comes from reps inside one job on one machine. The
 # auto-vs-system spread on those platforms is therefore a direct measurement of
@@ -57,8 +70,10 @@ PLATFORMS = [
 # dependencies' allocations (here aws-lc-sys), never to Rust's.
 COMMON = ["system", "auto", "mimalloc", "mimalloc_override"]
 
-# jemalloc-sys shells out to `sh` and `mingw32-make` and has no gnu_target
-# mapping for aarch64-pc-windows-msvc, so it cannot be built on Windows at all.
+# Not on Windows: tikv-jemalloc-sys 0.8.0 builds jemalloc for windows-gnu only.
+# For x86_64-pc-windows-msvc it passes --host=x86_64-pc-win32, which the bundled
+# config.sub rejects, and aarch64-pc-windows-msvc configures as a pthread
+# target and stops at the missing pthread.h (tikv/jemallocator#173 is open).
 JEMALLOC = ["jemalloc", "jemalloc_override"]
 
 # The RSS side of the tokio-flavor question is already settled (multi_thread
@@ -84,6 +99,17 @@ MT_ALLOCATORS = {"system", "auto"}
 # (.cargo/config.toml), both in runs 45024444992 and 45026762281. glibc's arena
 # limit is set with mallopt, which overrides GLIBC_TUNABLES, so no variant can
 # undo it any more.
+#
+# Runs 48541662405 and 48549314133, after jemalloc 5.4 and mimalloc's THP fix:
+# - glibc's mmap threshold fixed at 128 KiB cut scrape 8-9% at no time cost and
+#   ships (src/main.rs). Disabling the tcache cost 9-26% CPU on check.
+# - mimalloc with MIMALLOC_PURGE_DELAY=0 beat the system heap on Windows arm64
+#   (check -6%, tls -13%, scrape +3%) and ships there through auto-allocator.
+#   Purging at once and turning THP off cut mimalloc's own peak 13-36%
+#   elsewhere, but it still stayed above the system allocator.
+# - jemalloc with narenas:1,cache_oblivious:false beat glibc on scrape (-7%)
+#   and lost on check (+10-17%). tcache:false on macOS saved 1-5% for up to 16%
+#   more CPU on check.
 
 
 # Between-job reproducibility is allocator-dependent, and the auto-vs-system
@@ -102,6 +128,9 @@ NOISE_DUPES = [
     ("ubuntu-26.04", "jemalloc_override"),
     ("alpine", "jemalloc_override"),
     ("ubuntu-26.04", "mimalloc"),
+    # The question the xenial rows answer is whether mimalloc beats an old
+    # glibc, so that comparison gets its own measured floor.
+    ("ubuntu-16.04", "mimalloc"),
     # Both macOS runners: the shipped default is not the system allocator
     # there, and it had no between-job measurement at all.
     # jemalloc rather than jemalloc_override because
@@ -109,21 +138,15 @@ NOISE_DUPES = [
     # there, so the override variant already has a second job to compare with.
     ("macos-26", "jemalloc"),
     ("macos-26-intel", "jemalloc"),
+    # The shipped mimalloc on Windows arm64 rests on a 6-13% margin.
+    ("windows-11-vs2026-arm", "auto"),
 ]
 DUP_SUFFIX = "_dup"
 
 
-def alloc_envs(family: str, allocator: str) -> str:
-    allocator = allocator.removesuffix(DUP_SUFFIX)
-    variants = ["default"]
-    if allocator.startswith("mimalloc") and family == "linux":
-        variants.append("no_thp:MIMALLOC_ALLOW_THP=0")
-    return ";".join(variants)
-
-
 def main() -> None:
     cells = []
-    for platform, runner, alpine, family in PLATFORMS:
+    for platform, runner, wrapper, family in PLATFORMS:
         allocators = COMMON + ([] if family == "windows" else JEMALLOC)
         if family == "windows":
             # mimalloc-sys/build.rs ignores `override` when target_os is
@@ -146,10 +169,10 @@ def main() -> None:
                         "label": f"{platform} {allocator} mt={str(mt).lower()}",
                         "platform": platform,
                         "runner": runner,
-                        "alpine": alpine,
+                        "wrapper": wrapper,
                         "allocator": allocator,
                         "mt": str(mt).lower(),
-                        "alloc_envs": alloc_envs(family, allocator),
+                        "alloc_envs": "default",
                     }
                 )
 

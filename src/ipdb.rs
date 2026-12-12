@@ -243,15 +243,22 @@ impl DbType {
         let failed_to_write =
             || compact_str::format_compact!("failed to write to file: {}", tmp_path.display());
 
-        while let Some(chunk) = within(STALL_TIMEOUT, response.chunk()).await? {
-            writer.write_all(&chunk).await.wrap_err_with(failed_to_write)?;
-            #[cfg(feature = "tui")]
-            drop(tx.send(Event::App(AppEvent::IpDbDownloaded(self, chunk.len()))));
+        let received: crate::Result<()> = async {
+            while let Some(chunk) = within(STALL_TIMEOUT, response.chunk()).await? {
+                writer.write_all(&chunk).await.wrap_err_with(failed_to_write)?;
+                #[cfg(feature = "tui")]
+                drop(tx.send(Event::App(AppEvent::IpDbDownloaded(self, chunk.len()))));
+            }
+            Ok(())
         }
+        .await;
         drop(response);
 
-        writer.flush().await.wrap_err_with(failed_to_write)?;
+        // Dropping the file doesn't stop a write still under way. It has to end
+        // even if the download failed, or it could land in the file of a retry.
+        let flushed = writer.flush().await.wrap_err_with(failed_to_write);
         drop(writer);
+        received.and(flushed)?;
 
         // A body that isn't a database must not replace one that works.
         open_reader(tmp_path.clone()).await?;

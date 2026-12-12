@@ -28,6 +28,7 @@ jobs:
     needs:
       - licenses
     env:
+      CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=pypi depName=cargo-zigbuild
       CARGO_ZIGBUILD_VERSION: 0.24.1
       # renovate: datasource=pypi depName=ziglang
@@ -216,11 +217,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with:
-          toolchain: beta
-          target: ${{ matrix.target }}
-          cache: false
+      # Every runner ships rustup. setup-rust-toolchain first installs bash from
+      # Homebrew on macOS, which has no prebuilt one for Intel and compiles it.
+      - run: rustup toolchain install beta --profile minimal --target "${RUST_TARGET}" --no-self-update
+        shell: bash
       # cross builds the targets that zig ships no libc for (Android, Solaris,
       # illumos) and those that zig or cargo-zigbuild fail on, as
       # commented in the matrix.

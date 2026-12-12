@@ -287,14 +287,16 @@ jobs:
           - platform: "linux/amd64"
             tag: "amd64"
             runner: ubuntu-26.04
+          # The builder stage cross-compiles natively; QEMU only runs the few
+          # RUN steps of the final stage. Not every ARM runner can execute
+          # 32-bit code, so arm/v7 needs it too.
           - platform: "linux/arm/v7"
             tag: "arm-v7"
-            runner: ubuntu-26.04-arm
+            runner: ubuntu-26.04
+            qemu: true
           - platform: "linux/arm64/v8"
             tag: "arm64-v8"
             runner: ubuntu-26.04-arm
-          # The builder stage cross-compiles natively; QEMU only runs the few
-          # RUN steps of the final stage.
           - platform: "linux/ppc64le"
             tag: "ppc64le"
             runner: ubuntu-26.04

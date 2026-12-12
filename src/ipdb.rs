@@ -5,7 +5,10 @@ use tokio::io::AsyncWriteExt as _;
 
 #[cfg(feature = "tui")]
 use crate::event::{AppEvent, Event};
-use crate::utils::{is_container, pretty_error};
+use crate::{
+    http::retry_broken_body,
+    utils::{is_container, pretty_error},
+};
 
 const CACHE_DIRECTORY_NAME: &str = "proxy_scraper_checker";
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -91,13 +94,15 @@ impl DbType {
         let request = http_client.get(self.url()).headers(headers).timeout(Duration::MAX);
         drop(http_client);
 
-        let response = within(STALL_TIMEOUT, request.send()).await?.error_for_status()?;
+        let saved = self
+            .fetch(
+                request,
+                #[cfg(feature = "tui")]
+                tx,
+            )
+            .await?;
 
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_MODIFIED {
-            drop(response);
-            #[cfg(feature = "tui")]
-            drop(tx);
+        let Some(mut headers) = saved else {
             let db_path = self.db_path().await?;
             tracing::info!(
                 "Latest {} database is already cached at {}",
@@ -105,20 +110,7 @@ impl DbType {
                 db_path.display()
             );
             return Ok(());
-        }
-
-        if status != reqwest::StatusCode::OK {
-            return Err(eyre!("HTTP status error ({}) for url ({})", status, response.url(),));
-        }
-
-        let etag = response.headers().get(reqwest::header::ETAG).cloned();
-
-        self.save_db(
-            response,
-            #[cfg(feature = "tui")]
-            tx,
-        )
-        .await?;
+        };
 
         let in_container = is_container().await;
         let db_path = self.db_path().await?;
@@ -133,7 +125,7 @@ impl DbType {
         }
         drop(db_path);
 
-        let etag_saved = if let Some(etag_value) = etag {
+        let etag_saved = if let Some(etag_value) = headers.remove(reqwest::header::ETAG) {
             self.save_etag(etag_value).await
         } else {
             self.remove_etag().await
@@ -192,10 +184,52 @@ impl DbType {
         Ok(db_path)
     }
 
+    // The headers of the reply the database came in, or nothing if the cached
+    // one is still the latest.
+    async fn fetch(
+        self,
+        request: reqwest_middleware::RequestBuilder,
+        #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
+    ) -> crate::Result<Option<reqwest::header::HeaderMap>> {
+        retry_broken_body(request, |request| {
+            self.fetch_once(
+                request,
+                #[cfg(feature = "tui")]
+                &tx,
+            )
+        })
+        .await
+    }
+
+    async fn fetch_once(
+        self,
+        request: reqwest_middleware::RequestBuilder,
+        #[cfg(feature = "tui")] tx: &tokio::sync::mpsc::UnboundedSender<Event>,
+    ) -> crate::Result<Option<reqwest::header::HeaderMap>> {
+        let mut response = within(STALL_TIMEOUT, request.send()).await?.error_for_status()?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if status != reqwest::StatusCode::OK {
+            return Err(eyre!("HTTP status error ({}) for url ({})", status, response.url()));
+        }
+
+        let headers = std::mem::take(response.headers_mut());
+        self.save_db(
+            response,
+            #[cfg(feature = "tui")]
+            tx,
+        )
+        .await?;
+        Ok(Some(headers))
+    }
+
     async fn save_db(
         self,
         mut response: reqwest::Response,
-        #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
+        #[cfg(feature = "tui")] tx: &tokio::sync::mpsc::UnboundedSender<Event>,
     ) -> crate::Result<()> {
         #[cfg(feature = "tui")]
         drop(tx.send(Event::App(AppEvent::IpDbTotal(self, response.content_length()))));
@@ -215,8 +249,6 @@ impl DbType {
             drop(tx.send(Event::App(AppEvent::IpDbDownloaded(self, chunk.len()))));
         }
         drop(response);
-        #[cfg(feature = "tui")]
-        drop(tx);
 
         writer.flush().await.wrap_err_with(failed_to_write)?;
         drop(writer);
@@ -273,11 +305,8 @@ pub mod tests {
     #[cfg(feature = "tui")]
     use crate::event::{AppEvent, Event};
     use crate::{
-        config::tests::{temp_directory, test_config},
-        http::{
-            self,
-            tests::{serve, serve_then_stall},
-        },
+        config::tests::temp_directory,
+        http::tests::{client, serve, serve_then_stall},
     };
 
     const LIMIT: Duration = Duration::from_millis(200);
@@ -425,11 +454,6 @@ pub mod tests {
         }
     }
 
-    async fn client() -> reqwest_middleware::ClientWithMiddleware {
-        let config = test_config(|_| {}).await;
-        http::create_reqwest_client(&config).await.unwrap()
-    }
-
     // A response whose body is `body`, as a download gets it.
     async fn response_with(body: &[u8]) -> reqwest::Response {
         let head = format!(
@@ -446,7 +470,7 @@ pub mod tests {
             .save_db(
                 response,
                 #[cfg(feature = "tui")]
-                tokio::sync::mpsc::unbounded_channel().0,
+                &tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
     }
@@ -481,6 +505,56 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_cut_short_starts_over() {
+        let _cache = cache::take().await;
+        let body = cache::city_database();
+        let reply = |etag: &str, body: &[u8]| {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: \
+                 close\r\n\r\n",
+                cache::city_database().len()
+            );
+            [head.as_bytes(), body].concat()
+        };
+        let (address, requests) =
+            serve(vec![reply("\"v1\"", body.first_chunk::<9>().unwrap()), reply("\"v2\"", &body)])
+                .await;
+
+        let headers = DbType::Geo
+            .fetch(
+                client().await.get(format!("http://{address}/")),
+                #[cfg(feature = "tui")]
+                tokio::sync::mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(headers.get(reqwest::header::ETAG).unwrap(), "\"v2\"");
+        assert_eq!(std::fs::read(cache::database_path(DbType::Geo).await).unwrap(), body);
+        assert_eq!(requests.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_is_still_the_latest_is_left_alone() {
+        let _cache = cache::take().await;
+        let (address, _) =
+            serve(vec!["HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"]).await;
+
+        let headers = DbType::Geo
+            .fetch(
+                client().await.get(format!("http://{address}/")),
+                #[cfg(feature = "tui")]
+                tokio::sync::mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
+
+        assert!(headers.is_none());
+        assert!(!cache::database_path(DbType::Geo).await.exists());
+    }
+
+    #[tokio::test]
     async fn a_database_that_cannot_be_put_in_place_is_reported() {
         let _cache = cache::take().await;
         let path = cache::database_path(DbType::Asn).await;
@@ -503,7 +577,8 @@ pub mod tests {
         let response = response_with(&body).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        DbType::Geo.save_db(response, tx).await.unwrap();
+        DbType::Geo.save_db(response, &tx).await.unwrap();
+        drop(tx);
 
         let events: Vec<_> = std::iter::from_fn(move || rx.try_recv().ok()).collect();
         let total = u64::try_from(body.len()).unwrap();

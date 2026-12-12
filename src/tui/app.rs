@@ -312,8 +312,10 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
             redraw_now = true;
         }
         AppEvent::IpDbTotal(db_type, bytes) => {
-            state.db_mut(db_type).total =
-                usize::try_from(bytes.unwrap_or_default()).unwrap_or(usize::MAX);
+            let db = state.db_mut(db_type);
+            // A broken download starts over.
+            db.downloaded = 0;
+            db.total = usize::try_from(bytes.unwrap_or_default()).unwrap_or(usize::MAX);
         }
         AppEvent::IpDbDownloaded(db_type, bytes) => {
             let db = state.db_mut(db_type);
@@ -438,6 +440,8 @@ mod tests {
         let mut state = State { ticks: 3, ..State::default() };
         let token = CancellationToken::new();
         for event in [
+            AppEvent::IpDbTotal(DbType::Asn, Some(2_000_000)),
+            AppEvent::IpDbDownloaded(DbType::Asn, 500),
             AppEvent::IpDbTotal(DbType::Asn, Some(2_000_000)),
             AppEvent::IpDbDownloaded(DbType::Asn, 500),
             AppEvent::IpDbDownloaded(DbType::Asn, 500),

@@ -61,15 +61,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # The scripts call plain cargo, so beta becomes the default toolchain.
       - if: ${{ matrix.cell.wrapper != 'alpine' }}
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        run: |
+          rustup toolchain install beta --profile minimal --no-self-update
+          rustup default beta
+      - if: ${{ matrix.cell.wrapper != 'alpine' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          toolchain: beta
-          cache: true
           # One cache per runner instead of per cell: the cells differ only in
           # allocator features, so they share almost every dependency, and ~50
           # per-cell caches would push the CI caches out of the 10 GB quota.
-          cache-shared-key: allocator-bench-${{ matrix.cell.runner }}
+          shared-key: allocator-bench-${{ matrix.cell.runner }}
       - if: ${{ matrix.cell.wrapper == 'native' && runner.os != 'Windows' }}
         shell: bash
         run: bash .github/scripts/allocator_bench_unix.sh

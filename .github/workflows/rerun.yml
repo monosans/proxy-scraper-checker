@@ -28,11 +28,12 @@ jobs:
             sleep 10
           done
           newest=$(
-            gh api --method GET "repos/$GH_REPO/actions/workflows/$(jq .workflow_id <<< "$run")/runs" \
+            gh api --paginate --method GET "repos/$GH_REPO/actions/workflows/$(jq .workflow_id <<< "$run")/runs" \
               -f branch="$(jq -r .head_branch <<< "$run")" \
-              -f event="$(jq -r .event <<< "$run")" |
-              jq --argjson run "$run" \
-                '[.workflow_runs[] | select(.head_repository.id == $run.head_repository.id)][0].id'
+              -f event="$(jq -r .event <<< "$run")" \
+              -f created=">=$(jq -r .created_at <<< "$run")" |
+              jq --slurp --argjson run "$run" \
+                '[.[].workflow_runs[] | select(.head_repository.id == $run.head_repository.id)][0].id'
           )
           if [[ $(jq -r .conclusion <<< "$run") == failure && $newest == "$RUN_ID" ]]; then
             gh run rerun "$RUN_ID" --failed

@@ -6,7 +6,8 @@ on:
   pull_request:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  # A rerun waits for a newer run of the pull request instead of cancelling it.
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 permissions: {}
 env:
   CARGO_TERM_COLOR: always
@@ -585,6 +586,24 @@ jobs:
         env:
           NPM_CONFIG_MIN_RELEASE_AGE: "3" # days
           UV_EXCLUDE_NEWER: 3 days
+  rerun:
+    # Reruns the failed jobs up to three times, which gets past flaky tests and
+    # runners that never picked a job up. The Rerun workflow waits for this run
+    # to finish. A fork's pull request is left out: its token is read-only.
+    if: >-
+      ${{ failure() && github.run_attempt < 4 && (github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name == github.repository) }}
+    needs:
+      - check
+      - release
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: write # to start the Rerun workflow
+    steps:
+      - run: gh workflow run rerun.yml --field "run-id=$GITHUB_RUN_ID"
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
   rustfmt:
     runs-on: ubuntu-26.04
     steps:

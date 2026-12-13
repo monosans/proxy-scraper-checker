@@ -8,6 +8,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 permissions: {}
+env:
+  CARGO_TERM_COLOR: always
 jobs:
   check:
     if: ${{ always() && github.event_name == 'pull_request' }}
@@ -217,8 +219,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # Every runner ships rustup. setup-rust-toolchain first installs bash from
-      # Homebrew on macOS, which has no prebuilt one for Intel and compiles it.
       - run: rustup toolchain install beta --profile minimal --target "${RUST_TARGET}" --no-self-update
         shell: bash
       # cross builds the targets that zig ships no libc for (Android, Solaris,
@@ -535,16 +535,17 @@ jobs:
           - id: default
             features: ""
       fail-fast: false
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - run: rustup toolchain install beta --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          toolchain: beta
-          components: clippy
-          cache-key: x86_64-unknown-linux-gnu-${{ matrix.id }}
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ matrix.id }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +beta clippy --all-targets --features "${FEATURES}" --
         env:
           FEATURES: ${{ matrix.features }}
@@ -554,10 +555,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with:
-          toolchain: beta
-          cache: false
+      - run: rustup toolchain install beta --profile minimal --no-self-update
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-about
@@ -593,11 +591,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with:
-          toolchain: nightly
-          components: rustfmt
-          cache: false
+      # A nightly can ship without rustfmt; then take the newest one that has it.
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt --allow-downgrade --no-self-update
       - run: cargo +nightly fmt --check
   test:
     runs-on: ${{ matrix.runner }}
@@ -627,15 +622,20 @@ jobs:
             runner: windows-2025
             features: tui
       fail-fast: false
+    env:
+      CARGO_BUILD_WARNINGS: deny
+      # Smaller and faster test builds. Backtraces still name the functions.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST_BACKTRACE: short
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - run: rustup toolchain install beta --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          toolchain: beta
-          cache-key: test-${{ matrix.id }}
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ matrix.id }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +beta test ${NO_DEFAULT_FEATURES:+--no-default-features} --features "${FEATURES}" --locked
         shell: bash
         env:

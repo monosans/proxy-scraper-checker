@@ -19,24 +19,22 @@ jobs:
     steps:
       # A cancelled run stays as it is, and so does a run that a newer run of
       # the same branch has replaced: rerunning it would waste the runners or
-      # deploy an older commit.
-      - run: |
+      # deploy an older commit. A fork's branch of the same name doesn't count.
+      - shell: bash
+        run: |
           while true; do
-            status=$(gh run view "$RUN_ID" --json status --jq .status)
-            [[ $status == completed ]] && break
+            run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+            [[ $(jq -r .status <<< "$run") == completed ]] && break
             sleep 10
           done
-          run=$(gh run view "$RUN_ID" --json conclusion,event,headBranch,workflowDatabaseId)
-          latest=$(
-            gh run list \
-              --workflow "$(jq -r .workflowDatabaseId <<< "$run")" \
-              --branch "$(jq -r .headBranch <<< "$run")" \
-              --event "$(jq -r .event <<< "$run")" \
-              --limit 1 \
-              --json databaseId \
-              --jq '.[].databaseId'
+          newest=$(
+            gh api --method GET "repos/$GH_REPO/actions/workflows/$(jq .workflow_id <<< "$run")/runs" \
+              -f branch="$(jq -r .head_branch <<< "$run")" \
+              -f event="$(jq -r .event <<< "$run")" |
+              jq --argjson run "$run" \
+                '[.workflow_runs[] | select(.head_repository.id == $run.head_repository.id)][0].id'
           )
-          if [[ $(jq -r .conclusion <<< "$run") == failure && $latest == "$RUN_ID" ]]; then
+          if [[ $(jq -r .conclusion <<< "$run") == failure && $newest == "$RUN_ID" ]]; then
             gh run rerun "$RUN_ID" --failed
           fi
         env:

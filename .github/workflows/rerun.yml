@@ -1,0 +1,45 @@
+name: Rerun
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: The run to rerun the failed jobs of once it finishes
+        required: true
+        type: number
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.run-id }}
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  rerun:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      actions: write # to rerun the failed jobs
+    steps:
+      # A cancelled run stays as it is, and so does a run that a newer run of
+      # the same branch has replaced: rerunning it would waste the runners or
+      # deploy an older commit.
+      - run: |
+          while true; do
+            status=$(gh run view "$RUN_ID" --json status --jq .status)
+            [[ $status == completed ]] && break
+            sleep 10
+          done
+          run=$(gh run view "$RUN_ID" --json conclusion,event,headBranch,workflowDatabaseId)
+          latest=$(
+            gh run list \
+              --workflow "$(jq -r .workflowDatabaseId <<< "$run")" \
+              --branch "$(jq -r .headBranch <<< "$run")" \
+              --event "$(jq -r .event <<< "$run")" \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[].databaseId'
+          )
+          if [[ $(jq -r .conclusion <<< "$run") == failure && $latest == "$RUN_ID" ]]; then
+            gh run rerun "$RUN_ID" --failed
+          fi
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}

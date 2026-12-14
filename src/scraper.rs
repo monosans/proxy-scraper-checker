@@ -9,6 +9,7 @@ use crate::event::{AppEvent, Event};
 use crate::{
     HashSet,
     config::{Config, Source},
+    http::retry_broken_body,
     parsers::proxy_matches,
     proxy::{Proxy, ProxyAuth, ProxyType},
     utils::{plural, pretty_error},
@@ -158,6 +159,16 @@ async fn fetch_source(
     let max_bytes =
         if max_proxies == 0 { usize::MAX } else { max_proxies.saturating_mul(MAX_BYTES_PER_PROXY) };
 
+    let body = retry_broken_body(request, move |request| read_body(request, max_bytes)).await?;
+
+    Ok(String::from_utf8(body)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+async fn read_body(
+    request: reqwest_middleware::RequestBuilder,
+    max_bytes: usize,
+) -> crate::Result<Vec<u8>> {
     let mut response = request.send().await?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -166,10 +177,7 @@ async fn fetch_source(
         }
         body.extend_from_slice(&chunk);
     }
-    drop(response);
-
-    Ok(String::from_utf8(body)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    Ok(body)
 }
 
 async fn read_source_file(path: std::path::PathBuf) -> crate::Result<String> {
@@ -376,6 +384,18 @@ mod tests {
         let (address, _) = serve(vec![reply(b"\xff 1.1.1.1:80 \xfe 2.2.2.2:80")]).await;
         let proxies = scrape_source(&format!("http://{address}/"), 0).await;
         assert_eq!(sorted(&proxies), ["http://1.1.1.1:80", "http://2.2.2.2:80"]);
+    }
+
+    #[tokio::test]
+    async fn a_source_cut_short_is_fetched_again() {
+        let whole = reply(b"1.1.1.1:80 2.2.2.2:80");
+        let cut = whole.strip_suffix(b" 2.2.2.2:80").unwrap().to_vec();
+        let (address, requests) = serve(vec![cut, whole]).await;
+
+        let proxies = scrape_source(&format!("http://{address}/"), 0).await;
+
+        assert_eq!(sorted(&proxies), ["http://1.1.1.1:80", "http://2.2.2.2:80"]);
+        assert_eq!(requests.lock().len(), 2);
     }
 
     #[tokio::test]

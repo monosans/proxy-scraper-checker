@@ -81,8 +81,9 @@ user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 max_proxies_per_source = 100000
 
 # Seconds to fetch one source, connection included. Sources are fetched in parallel, and
-# one that fails to connect or answers 408, 429, 500, 502, 503 or 504 is retried up to
-# twice. The ASN and geolocation downloads have no such limit: they only give up after a
+# one that fails to connect, loses the connection or answers 408, 429, 500, 502, 503 or
+# 504 is retried up to twice, each time with the same limit. The ASN and geolocation
+# downloads are retried the same way but have no such limit: they only give up after a
 # minute without data.
 timeout = 10.0
 

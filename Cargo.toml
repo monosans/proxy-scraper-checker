@@ -66,14 +66,14 @@ regex = "=1.13.2"
 reqwest = { version = "=0.13.5", features = ["brotli", "gzip", "socks"] }
 reqwest-middleware = "=0.5.2"
 rlimit = "=0.12.0"
-rustls = { version = "=0.23.48", default-features = false, features = [
+rustls = { version = "=0.23.49", default-features = false, features = [
   "aws_lc_rs",
   "brotli",
   "prefer-post-quantum",
   "std",
   "tls12",
 ] }
-serde = "=1.0.229"
+serde = "=1.0.230"
 serde_json = "=1.0.157"
 tikv-jemallocator = { version = "=0.8.0", default-features = false, optional = true }
 tokio = { version = "=1.54.1", features = [
@@ -97,7 +97,7 @@ tracing-subscriber = { version = "=0.3.23", features = ["parking_lot"] }
 tui-logger = { version = "=0.18.3", features = [
   "tracing-support",
 ], optional = true }
-unicode-segmentation = { version = "=1.13.3", optional = true }
+unicode-segmentation = { version = "=1.14.0", optional = true }
 unicode-width = { version = "=0.2.3", optional = true }
 url = "=2.5.9"
 

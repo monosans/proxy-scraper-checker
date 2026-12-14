@@ -4,6 +4,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use color_eyre::eyre::OptionExt as _;
+
 use crate::config::Config;
 
 const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -164,8 +166,10 @@ impl reqwest_middleware::Middleware for RetryMiddleware {
                     return Ok(resp);
                 }
                 Err(err) => {
+                    let connection_failed =
+                        err.is_connect() || (err.is_request() && !err.is_timeout());
                     if attempt < DEFAULT_MAX_RETRIES
-                        && err.is_connect()
+                        && connection_failed
                         && let Some(delay) = calculate_retry_timeout(None, attempt)
                     {
                         drop(err);
@@ -177,6 +181,34 @@ impl reqwest_middleware::Middleware for RetryMiddleware {
                 }
             }
         }
+    }
+}
+
+// The middleware is done as soon as a reply starts. `fetch` has to both send
+// the request and read the body, so a connection that breaks midway gets the
+// whole reply again.
+pub async fn retry_broken_body<T, F, Fut>(
+    request: reqwest_middleware::RequestBuilder,
+    fetch: F,
+) -> crate::Result<T>
+where
+    F: Fn(reqwest_middleware::RequestBuilder) -> Fut,
+    Fut: Future<Output = crate::Result<T>>,
+{
+    let mut attempt: u32 = 0;
+    loop {
+        let result = fetch(request.try_clone().ok_or_eyre("request is not cloneable")?).await;
+        if attempt < DEFAULT_MAX_RETRIES
+            && let Err(e) = &result
+            && e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_decode() && !e.is_timeout())
+            && let Some(delay) = calculate_retry_timeout(None, attempt)
+        {
+            drop(result);
+            tokio::time::sleep(delay).await;
+            attempt = attempt.saturating_add(1);
+            continue;
+        }
+        return result;
     }
 }
 
@@ -205,7 +237,10 @@ pub async fn create_reqwest_client(
 pub mod tests {
     use std::{
         net::SocketAddr,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::{Duration, SystemTime},
     };
 
@@ -216,10 +251,11 @@ pub mod tests {
         sync::oneshot,
     };
 
-    use super::{backoff, calculate_retry_timeout, parse_retry_after};
+    use super::{backoff, calculate_retry_timeout, parse_retry_after, retry_broken_body};
     use crate::config::tests::test_config;
 
     const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\no";
     const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After-Ms: \
                                1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const NOT_FOUND: &str =
@@ -277,13 +313,13 @@ pub mod tests {
         (address, holder)
     }
 
-    async fn get(address: SocketAddr) -> reqwest_middleware::Result<reqwest::Response> {
+    pub async fn client() -> reqwest_middleware::ClientWithMiddleware {
         let config = test_config(|_| {}).await;
-        let client = super::create_reqwest_client(&config).await.unwrap();
-        drop(config);
-        let request = client.get(format!("http://{address}/"));
-        drop(client);
-        request.send().await
+        super::create_reqwest_client(&config).await.unwrap()
+    }
+
+    async fn get(address: SocketAddr) -> reqwest_middleware::Result<reqwest::Response> {
+        client().await.get(format!("http://{address}/")).send().await
     }
 
     fn header(name: &'static str, value: &str) -> HeaderMap {
@@ -301,10 +337,51 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn a_connection_closed_before_the_reply_is_retried() {
+        let (address, requests) = serve(vec!["", OK]).await;
+        let response = get(address).await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        assert_eq!(requests.lock().len(), 2);
+    }
+
+    #[tokio::test]
     async fn retries_run_out() {
         let (address, requests) = serve(vec![UNAVAILABLE, UNAVAILABLE, UNAVAILABLE, OK]).await;
         get(address).await.unwrap_err();
         assert_eq!(requests.lock().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_keeps_breaking_is_given_up_on() {
+        let (address, requests) = serve(vec![CUT_SHORT, CUT_SHORT, CUT_SHORT, OK]).await;
+        let request = client().await.get(format!("http://{address}/"));
+
+        let error =
+            retry_broken_body(request, async |request| Ok(request.send().await?.text().await?))
+                .await
+                .unwrap_err();
+
+        assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_decode(), "{error}");
+        assert_eq!(requests.lock().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_too_slow_is_not_retried() {
+        let (address, _held) =
+            serve_then_stall("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no").await;
+        let request =
+            client().await.get(format!("http://{address}/")).timeout(Duration::from_millis(200));
+        let attempts = AtomicUsize::new(0);
+
+        let error = retry_broken_body(request, async |request| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(request.send().await?.text().await?)
+        })
+        .await
+        .unwrap_err();
+
+        assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_timeout(), "{error}");
+        assert_eq!(attempts.into_inner(), 1);
     }
 
     #[tokio::test]
@@ -317,11 +394,9 @@ pub mod tests {
     #[tokio::test]
     async fn a_request_that_cannot_be_repeated_is_refused() {
         let (address, requests) = serve(vec![OK]).await;
-        let config = test_config(|_| {}).await;
-        let client = super::create_reqwest_client(&config).await.unwrap();
-        drop(config);
 
-        let error = client
+        let error = client()
+            .await
             .post(format!("http://{address}/"))
             .body(reqwest::Body::wrap(String::from("streamed")))
             .send()

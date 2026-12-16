@@ -7,6 +7,7 @@ targets = [
   "aarch64-unknown-freebsd",
   "aarch64-unknown-linux-gnu",
   "aarch64-unknown-linux-musl",
+  "aarch64-unknown-linux-ohos",
   "arm-linux-androideabi",
   "arm-unknown-linux-gnueabi",
   "arm-unknown-linux-gnueabihf",
@@ -49,6 +50,7 @@ targets = [
   "x86_64-unknown-illumos",
   "x86_64-unknown-linux-gnu",
   "x86_64-unknown-linux-musl",
+  "x86_64-unknown-linux-ohos",
   "x86_64-unknown-netbsd",
 ]
 private = { ignore = true }

@@ -8,7 +8,7 @@ It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each
 
 ## Features
 
-- Async Rust, shipped as a single binary for Windows, Linux, macOS, Android, FreeBSD, NetBSD, illumos and Solaris. Nothing to install.
+- Async Rust, shipped as a single binary for Windows, Linux, macOS, Android, OpenHarmony, FreeBSD, NetBSD, illumos and Solaris. Nothing to install.
 - Proxies are pattern-matched out of raw text, HTML or JSON, so sources need no cleanup as long as host and port stay together. `scheme://user:pass@host:port` and CIDR ranges are understood, from URLs or local files.
 - Every proxy has to fetch a real URL _in full_ to survive, so ones that connect and then stall get dropped. Results are deduplicated across sources.
 - Each working proxy comes with its response time, and with its exit IP when `check_url` returns one. ASN and city-level geolocation are looked up in offline MaxMind databases, so there are no per-proxy API calls.
@@ -103,11 +103,11 @@ Pre-built archives are produced by CI from the latest commit on `main` and publi
    | 32-bit Intel or AMD                                               | `i686`        | [Download][i686-unknown-linux-gnu] (2.17+)              | [Download][i686-unknown-linux-musl]        |
    | 64-bit RISC-V                                                     | `riscv64`     | [Download][riscv64gc-unknown-linux-gnu] (2.29+)         | [Download][riscv64gc-unknown-linux-musl]   |
    | LoongArch                                                         | `loongarch64` | [Download][loongarch64-unknown-linux-gnu] (2.36+)       | [Download][loongarch64-unknown-linux-musl] |
-   | 64-bit PowerPC, little-endian                                     | `ppc64le`     | [Download][powerpc64le-unknown-linux-gnu] (2.32+)       | [Download][powerpc64le-unknown-linux-musl] |
-   | 64-bit PowerPC, big-endian                                        | `ppc64`       | [Download][powerpc64-unknown-linux-gnu] (2.39+)         | [Download][powerpc64-unknown-linux-musl]   |
-   | 32-bit PowerPC                                                    | `ppc`         | [Download][powerpc-unknown-linux-gnu] (2.39+)           | —                                          |
+   | 64-bit PowerPC, little-endian                                     | `ppc64le`     | [Download][powerpc64le-unknown-linux-gnu] (2.17+)       | [Download][powerpc64le-unknown-linux-musl] |
+   | 64-bit PowerPC, big-endian                                        | `ppc64`       | [Download][powerpc64-unknown-linux-gnu] (2.17+)         | [Download][powerpc64-unknown-linux-musl]   |
+   | 32-bit PowerPC                                                    | `ppc`         | [Download][powerpc-unknown-linux-gnu] (2.17+)           | —                                          |
    | IBM Z                                                             | `s390x`       | [Download][s390x-unknown-linux-gnu] (2.17+)             | —                                          |
-   | 64-bit SPARC                                                      | `sparc64`     | [Download][sparc64-unknown-linux-gnu] (2.39+)           | —                                          |
+   | 64-bit SPARC                                                      | `sparc64`     | [Download][sparc64-unknown-linux-gnu] (2.23+)           | —                                          |
    | 32-bit ARMv5                                                      | `armv5tel`    | [Download][armv5te-unknown-linux-gnueabi] (2.23+)       | [Download][armv5te-unknown-linux-musleabi] |
    | 32-bit x86 without SSE2 (Pentium III, Athlon XP and older)        | `i686`        | [Download][i586-unknown-linux-gnu] (2.17+)              | [Download][i586-unknown-linux-musl]        |
    | 32-bit ARMv7 without hardware floating point                      | `armv7l`      | [Download][armv7-unknown-linux-gnueabi] (2.27+)         | [Download][armv7-unknown-linux-musleabi]   |
@@ -200,6 +200,31 @@ The script picks the right archive by itself. To fetch one by hand, match the ou
 [i686-linux-android]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-i686-linux-android.zip
 [thumbv7neon-linux-androideabi]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-thumbv7neon-linux-androideabi.zip
 [x86_64-linux-android]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-x86_64-linux-android.zip
+
+</details>
+
+<details>
+<summary>OpenHarmony</summary>
+
+1. Run `uname -m` and download the archive from the matching row. It needs OpenHarmony 5.0 or newer.
+
+   | Processor           | `uname -m` | Download                               |
+   | ------------------- | ---------- | -------------------------------------- |
+   | 64-bit ARM          | `aarch64`  | [Download][aarch64-unknown-linux-ohos] |
+   | 64-bit Intel or AMD | `x86_64`   | [Download][x86_64-unknown-linux-ohos]  |
+
+2. Extract the archive to a dedicated folder.
+
+3. Edit `config.toml`.
+
+4. Run it from that folder:
+
+   ```bash
+   ./proxy-scraper-checker
+   ```
+
+[aarch64-unknown-linux-ohos]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-aarch64-unknown-linux-ohos.zip
+[x86_64-unknown-linux-ohos]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-x86_64-unknown-linux-ohos.zip
 
 </details>
 

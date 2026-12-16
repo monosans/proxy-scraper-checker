@@ -71,6 +71,9 @@ jobs:
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+          - target: aarch64-unknown-linux-ohos
+            runner: ubuntu-26.04
+            builder: cargo
           - target: arm-linux-androideabi
             runner: ubuntu-26.04
             builder: cross
@@ -112,6 +115,11 @@ jobs:
           - target: armv7-unknown-linux-musleabihf
             runner: ubuntu-26.04
             builder: zigbuild
+          # Rust calls the 32-bit time functions of OpenHarmony's libc with 64-bit
+          # structures, so the program panics as soon as it reads the clock.
+          # - target: armv7-unknown-linux-ohos
+          #   runner: ubuntu-26.04
+          #   builder: cargo
           - target: i586-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: zigbuild
@@ -149,12 +157,11 @@ jobs:
           - target: powerpc64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
-          # aws-lc links against the IEEE 128-bit long double symbols that
-          # glibc added in 2.32.
+          # With zig, aws-lc links against the IEEE 128-bit long double symbols
+          # that glibc added in 2.32.
           - target: powerpc64le-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: zigbuild
-            glibc: "2.32"
+            builder: cross
           - target: powerpc64le-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
@@ -211,6 +218,9 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+          - target: x86_64-unknown-linux-ohos
+            runner: ubuntu-26.04
+            builder: cargo
           - target: x86_64-unknown-netbsd
             runner: ubuntu-26.04
             builder: zigbuild
@@ -222,6 +232,26 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install beta --profile minimal --target "${RUST_TARGET}" --no-self-update
         shell: bash
+      # zig's standard library does not know the OpenHarmony ABI, so the compiler
+      # of the OpenHarmony SDK builds these targets.
+      - id: ohos-sdk
+        if: ${{ endsWith(matrix.target, '-ohos') }}
+        uses: openharmony-rs/setup-ohos-sdk@b312caf8a43bb836aa24c08f65f97e1f09a89cad # v1.0.1
+        with:
+          version: "5.0.0"
+          components: native
+          cache: false
+      - if: ${{ endsWith(matrix.target, '-ohos') }}
+        run: |
+          target="${RUST_TARGET//-/_}"
+          {
+            echo "AR_${target}=${OHOS_SDK_NATIVE}/llvm/bin/llvm-ar"
+            echo "CARGO_TARGET_${target^^}_LINKER=${OHOS_SDK_NATIVE}/llvm/bin/${RUST_TARGET}-clang"
+            echo "CC_${target}=${OHOS_SDK_NATIVE}/llvm/bin/${RUST_TARGET}-clang"
+            echo "OHOS_SDK_NATIVE=${OHOS_SDK_NATIVE}"
+          } >> "${GITHUB_ENV}"
+        env:
+          OHOS_SDK_NATIVE: ${{ steps.ohos-sdk.outputs.ohos_sdk_native }}
       # cross builds the targets that zig ships no libc for (Android, Solaris,
       # illumos) and those that zig or cargo-zigbuild fail on, as
       # commented in the matrix.
@@ -243,7 +273,7 @@ jobs:
           echo "CARGO_ZIGBUILD_PYTHON_PATH=$(uv tool dir)/cargo-zigbuild/bin/python" >> "${GITHUB_ENV}"
       # The .<version> suffix links the gnu targets against that glibc: the
       # oldest one Rust supports on the target, so the binaries also start on
-      # old distributions.
+      # old distributions. Cross.toml does the same for the targets cross builds.
       - if: ${{ matrix.builder == 'zigbuild' }}
         run: cargo +beta zigbuild --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
         env:

@@ -37,3 +37,31 @@ pre-build = [
   "sed -i -E 's/(android(eabi)?)28/\\121/' /android-ndk/bin/*-gcc /android-ndk/bin/*-g++"
 ]
 env.passthrough = ["CROSS_ANDROID_SDK=21"]
+
+# cross builds its gnu images with glibc 2.39. Link against the oldest glibc Rust
+# supports on the target instead, so the binaries also start on old
+# distributions. libgcc_s in the images needs symbols of the newer glibc, which
+# the one on the user's system does not.
+[target.powerpc-unknown-linux-gnu]
+pre-build = "./.github/scripts/cross_oldest_glibc.sh"
+env.passthrough = [
+  "CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-Wl,--allow-shlib-undefined",
+]
+
+[target.powerpc64-unknown-linux-gnu]
+pre-build = "./.github/scripts/cross_oldest_glibc.sh"
+env.passthrough = [
+  "CARGO_TARGET_POWERPC64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-Wl,--allow-shlib-undefined",
+]
+
+[target.powerpc64le-unknown-linux-gnu]
+pre-build = "./.github/scripts/cross_oldest_glibc.sh"
+env.passthrough = [
+  "CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-Wl,--allow-shlib-undefined",
+]
+
+[target.sparc64-unknown-linux-gnu]
+pre-build = "./.github/scripts/cross_oldest_glibc.sh"
+env.passthrough = [
+  "CARGO_TARGET_SPARC64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-Wl,--allow-shlib-undefined",
+]

@@ -4,3 +4,5 @@
 !/LICENSE
 !/LICENSE-THIRD-PARTY
 !/src/
+# cross builds its images from this directory too.
+!/.github/scripts/cross_oldest_glibc.sh

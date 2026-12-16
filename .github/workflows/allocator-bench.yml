@@ -54,7 +54,7 @@ jobs:
       WARMUPS: ${{ inputs.warmups }}
       RUN_ID: ${{ github.run_id }}
       # renovate: datasource=pypi depName=cargo-zigbuild
-      CARGO_ZIGBUILD_VERSION: 0.24.1
+      CARGO_ZIGBUILD_VERSION: 0.25.0
       # renovate: datasource=pypi depName=ziglang
       ZIG_VERSION: 0.17.1
     steps:

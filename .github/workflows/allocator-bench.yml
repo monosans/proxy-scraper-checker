@@ -17,6 +17,8 @@ on:
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
+  # Benchmarks run one at a time, and each one dispatched waits its turn.
+  queue: max
 permissions: {}
 jobs:
   matrix:

@@ -39,29 +39,7 @@ quiet() {
 quiet openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
   -keyout "${dir}/tls.key" -out "${dir}/tls.pem"
 # The live workload's site, signed by a CA that the program trusts.
-printf '%s\n' basicConstraints=critical,CA:TRUE keyUsage=critical,keyCertSign \
-  subjectKeyIdentifier=hash > "${dir}/ca.ext"
-printf '%s\n' basicConstraints=critical,CA:FALSE keyUsage=critical,digitalSignature \
-  extendedKeyUsage=serverAuth subjectAltName=IP:127.0.0.1 subjectKeyIdentifier=hash \
-  authorityKeyIdentifier=keyid > "${dir}/site.ext"
-for name in ca site; do
-  quiet openssl ecparam -name prime256v1 -genkey -noout -out "${dir}/${name}.key"
-done
-quiet openssl req -new -key "${dir}/ca.key" -subj "/CN=PGO training CA" -out "${dir}/ca.csr"
-quiet openssl x509 -req -days 1 -in "${dir}/ca.csr" -signkey "${dir}/ca.key" \
-  -extfile "${dir}/ca.ext" -out "${dir}/ca.pem"
-quiet openssl req -new -key "${dir}/site.key" -subj /CN=127.0.0.1 -out "${dir}/site.csr"
-quiet openssl x509 -req -days 1 -in "${dir}/site.csr" -CA "${dir}/ca.pem" -CAkey "${dir}/ca.key" \
-  -set_serial 1 -extfile "${dir}/site.ext" -out "${dir}/site.pem"
-# macOS and Windows verify against the system's store, everything else against
-# SSL_CERT_FILE when it's set.
-case "$(uname -s)" in
-  Darwin)
-    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \
-      "${dir}/ca.pem"
-    ;;
-  MINGW* | MSYS*) quiet certutil -addstore -f Root "${dir}/ca.pem" ;;
-esac
+bench/live_certs.sh "${dir}"
 export SSL_CERT_FILE="${dir}/ca.pem"
 
 "${PYTHON:-python3}" bench/tls_server.py --port 18443 --cert "${dir}/tls.pem" \

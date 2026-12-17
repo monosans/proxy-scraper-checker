@@ -47,9 +47,41 @@ if ($mt -eq 'true') { $features += 'tokio-multi-thread' }
 $buildArgs = @('build', '--release', '--locked') + $noDefault
 if ($features.Count -gt 0) { $buildArgs += @('--features', ($features -join ',')) }
 
+# Built like the releases, with profile-guided optimization: see
+# allocator_bench_unix.sh. The training and merge scripts are bash, so they run
+# in Git Bash, not in the WSL bash that System32 may put first on PATH.
+$gitBash = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin\bash.exe'
+$py = $null
+foreach ($candidate in 'python', 'python3') {
+  $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+  # Skip the Windows Store execution-alias stubs, which exit without running.
+  if ($cmd -and $cmd.Source -notlike '*WindowsApps*') { $py = $cmd.Source; break }
+}
+if (-not $py) { throw 'python not found, which PGO training needs' }
+$profiles = Join-Path (Get-Location).Path 'bench-pgo'
+if (Test-Path $profiles) { Remove-Item $profiles -Recurse -Force }
+
+# Profiles from a build that link.exe linked for ARM64 are malformed:
+# https://github.com/rust-lang/rust/issues/150123
+$env:RUSTFLAGS = '-Cprofile-generate'
+if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $env:RUSTFLAGS += ' -Clinker=rust-lld' }
+Write-Host "instrumented cargo $($buildArgs -join ' ')"
+& cargo @buildArgs
+if ($LASTEXITCODE -ne 0) { throw "instrumented cargo build failed with exit code $LASTEXITCODE" }
+
+$env:LLVM_PROFILE_FILE = "$profiles\%p-%m.profraw"
+$env:PYTHON = $py
+& $gitBash .github/scripts/pgo_train.sh target/release/proxy-scraper-checker.exe
+if ($LASTEXITCODE -ne 0) { throw "PGO training failed with exit code $LASTEXITCODE" }
+Remove-Item env:LLVM_PROFILE_FILE
+& $gitBash -c 'exec .github/scripts/pgo_merge.sh bench-pgo/merged.profdata bench-pgo/*.profraw'
+if ($LASTEXITCODE -ne 0) { throw "merging the PGO profiles failed with exit code $LASTEXITCODE" }
+
+$env:RUSTFLAGS = "-Cprofile-use=$profiles\merged.profdata"
 Write-Host "cargo $($buildArgs -join ' ')"
 & cargo @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+Remove-Item env:RUSTFLAGS
 
 $exe = (Resolve-Path 'target\release\proxy-scraper-checker.exe').Path
 
@@ -184,6 +216,55 @@ function Start-TlsServer {
   return $false
 }
 
+# --- live workload support -------------------------------------------------
+# See allocator_bench_unix.sh: bench/live_server.py on the port of check_url in
+# bench/config.live.toml, and all 300 working proxies pass in every run.
+$livePort = 18444
+$liveWorking = 300
+$script:liveProc = $null
+
+function Stop-LiveServer {
+  if ($script:liveProc -and -not $script:liveProc.HasExited) {
+    try { $script:liveProc.Kill() } catch { }
+  }
+  $script:liveProc = $null
+}
+
+# Like Start-TlsServer, returns $false to skip the workload.
+function Start-LiveServer {
+  $script:liveProc = $null
+  # Adds the CA to the machine's root store, which the program verifies with.
+  & $gitBash bench/live_certs.sh bench-live *> bench-live-certs.log
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "::warning::could not set up the live workload's certificates, skipping it"
+    Get-Content bench-live-certs.log | Write-Host
+    return $false
+  }
+  $script:liveProc = Start-Process -FilePath $py -PassThru -NoNewWindow `
+    -ArgumentList @('bench/live_server.py', '--port', "$livePort",
+      '--cert', 'bench-live/site.pem', '--key', 'bench-live/site.key') `
+    -RedirectStandardOutput bench-live-server.log `
+    -RedirectStandardError bench-live-server.err
+  for ($w = 0; $w -lt 150; $w++) {
+    try {
+      $probe = New-Object System.Net.Sockets.TcpClient
+      $probe.Connect('127.0.0.1', $livePort)
+      $connected = $probe.Connected
+      $probe.Close()
+      if ($connected) { return $true }
+    }
+    catch { }
+    if ($script:liveProc.HasExited) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  Write-Host '::warning::live server never became ready, skipping the live workload'
+  foreach ($f in 'bench-live-server.log', 'bench-live-server.err') {
+    if (Test-Path $f) { Get-Content $f | Write-Host }
+  }
+  Stop-LiveServer
+  return $false
+}
+
 # Workloads and tuning variants are loops inside the job, not matrix axes:
 # neither needs a rebuild, and the build is what costs minutes.
 #
@@ -194,6 +275,9 @@ function Start-TlsServer {
 # ("default") and the interleaving would be a no-op.
 foreach ($workload in $workloads) {
   if ($workload -eq 'tls' -and -not (Start-TlsServer)) { continue }
+  if ($workload -eq 'live' -and -not (Start-LiveServer)) { continue }
+  # config.live.toml writes to .\out, the others to .\bench-out.
+  $outDir = if ($workload -eq 'live') { 'out' } else { 'bench-out' }
 
   foreach ($allocEnv in $allocEnvs) {
     $allocEnvName = $allocEnv.Split(':')[0]
@@ -227,7 +311,7 @@ foreach ($workload in $workloads) {
 
       # See allocator_bench_unix.sh: a run with nothing to write leaves the
       # previous output in place, which proxies_out would otherwise count.
-      foreach ($previous in 'bench-out\proxies', 'bench-out\proxies.json', 'bench-out\proxies_pretty.json') {
+      foreach ($previous in "$outDir\proxies", "$outDir\proxies.json", "$outDir\proxies_pretty.json") {
         if (Test-Path -LiteralPath $previous) {
           Remove-Item -LiteralPath $previous -Recurse -Force
         }
@@ -276,7 +360,7 @@ foreach ($workload in $workloads) {
       # The log groups thousands with commas.
       $m = [regex]::Match((Get-Content $log -Raw), 'Started checking ([\d,]+) proxies')
       if ($m.Success) { $checked = [int]($m.Groups[1].Value -replace ',', '') }
-      $outFile = 'bench-out\proxies\all.txt'
+      $outFile = "$outDir\proxies\all.txt"
       $outN = if (Test-Path $outFile) { @(Get-Content $outFile).Count } else { 0 }
 
       # See the matching note in allocator_bench_unix.sh: config.rs clamps
@@ -309,6 +393,10 @@ foreach ($workload in $workloads) {
       if ($workload -eq 'scrape' -and $outN -eq 0) {
         Get-Content $log -Tail 40 | Write-Host
         throw "rep $i wrote no proxies: corpus or config is wrong"
+      }
+      if ($workload -eq 'live' -and $outN -ne $liveWorking) {
+        Get-Content $log -Tail 40 | Write-Host
+        throw "rep $i found $outN working proxies, not $liveWorking"
       }
 
       if ($i -le $warmups) { continue }
@@ -369,6 +457,8 @@ foreach ($workload in $workloads) {
     }
     Stop-TlsServer
   }
+  if ($workload -eq 'live') { Stop-LiveServer }
 }
 
 Stop-TlsServer
+Stop-LiveServer

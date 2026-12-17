@@ -10,10 +10,11 @@ on:
         default: "1"
       workloads:
         description: >-
-          Space-separated subset of "check scrape tls". Only tls completes a TLS
-          handshake, so only tls exercises aws-lc-sys and can tell the override
-          features apart from a no-op.
-        default: check scrape tls
+          Space-separated subset of "check scrape tls live". Only tls and live
+          complete a TLS handshake, so only they exercise aws-lc-sys and can
+          tell the override features apart from a no-op. live is the closest
+          to a real run: working proxies checked over verified TLS.
+        default: check scrape tls live
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -66,7 +67,7 @@ jobs:
       # The scripts call plain cargo, so beta becomes the default toolchain.
       - if: ${{ matrix.cell.wrapper != 'alpine' }}
         run: |
-          rustup toolchain install beta --profile minimal --no-self-update
+          rustup toolchain install beta --profile minimal --component llvm-tools --no-self-update
           rustup default beta
       - if: ${{ matrix.cell.wrapper != 'alpine' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

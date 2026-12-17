@@ -12,8 +12,12 @@ set -euo pipefail
 exe="$1"
 shift
 dir="$(mktemp -d)"
-openssl req -x509 -newkey rsa:2048 -keyout "${dir}/key.pem" -out "${dir}/cert.pem" \
-  -days 1 -nodes -subj "/CN=127.0.0.1" 2> /dev/null
+# Git Bash on Windows would turn the subject into a path.
+if ! MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -keyout "${dir}/key.pem" \
+  -out "${dir}/cert.pem" -days 1 -nodes -subj "/CN=127.0.0.1" 2> "${dir}/openssl.log"; then
+  cat "${dir}/openssl.log" >&2
+  exit 1
+fi
 "${PYTHON:-python3}" bench/tls_server.py --port 18443 --cert "${dir}/cert.pem" \
   --key "${dir}/key.pem" --count-file "${dir}/count.txt" > "${dir}/server.log" 2>&1 &
 server=$!

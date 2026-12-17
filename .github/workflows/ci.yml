@@ -171,7 +171,8 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             pgo: true
-            pgo-platform: linux/ppc64
+            # QEMU's Docker images leave out big-endian ppc64, so Ubuntu's runs it.
+            pgo-qemu: qemu-ppc64
           # aws-lc links against the IEEE 128-bit long double symbols that
           # glibc added in 2.32.
           - target: powerpc64le-unknown-linux-gnu
@@ -296,6 +297,8 @@ jobs:
           RUSTFLAGS: -Cprofile-generate${{ matrix.target == 'aarch64-pc-windows-msvc' && ' -Clinker=rust-lld' || '' }}
       - if: ${{ matrix.pgo-platform }}
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - if: ${{ matrix.pgo-qemu }}
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends qemu-user
       # The musl builds are static and run under QEMU as they are. The gnu ones
       # need a glibc of their architecture, and the runner's CA certificates,
       # without which the program stops at startup.
@@ -304,16 +307,21 @@ jobs:
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
           PGO_PLATFORM: ${{ matrix.pgo-platform }}
+          PGO_QEMU: ${{ matrix.pgo-qemu }}
+          # Docker 29.4.2 on the runners blocks socketcall, which 32-bit x86
+          # glibc makes sockets with: https://github.com/moby/moby/issues/52506
+          PGO_SECCOMP: ${{ matrix.target == 'i686-unknown-linux-gnu' && 'seccomp=unconfined' || '' }}
           PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         run: |
           exe="target/${RUST_TARGET}/release/${EXECUTABLE}"
           if [[ -n "${PGO_PLATFORM}" && "${RUST_TARGET}" == *-gnu* ]]; then
             .github/scripts/pgo_train.sh "${exe}" docker run --rm --platform "${PGO_PLATFORM}" \
+              ${PGO_SECCOMP:+--security-opt "${PGO_SECCOMP}"} --user "$(id -u):$(id -g)" \
               --network host --volume "${PWD}:${PWD}" --workdir "${PWD}" \
               --volume /etc/ssl/certs:/etc/ssl/certs:ro \
               --env LLVM_PROFILE_FILE --env PROXY_SCRAPER_CHECKER_CONFIG docker.io/debian:trixie-slim
           else
-            .github/scripts/pgo_train.sh "${exe}"
+            .github/scripts/pgo_train.sh "${exe}" ${PGO_QEMU:+"${PGO_QEMU}"}
           fi
       # CI has no terminal, so training never runs the TUI, and the bench
       # configs turn the GeoIP databases off. Left out of the profile, that

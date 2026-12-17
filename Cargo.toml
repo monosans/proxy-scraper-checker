@@ -43,7 +43,7 @@ futures = { version = "=0.3.34", default-features = false, features = [
   "std",
 ], optional = true }
 http = "=1.6.0"
-httpdate = "=1.0.3"
+httpdate = "=1.0.4"
 ipnet = "=2.12.3"
 itoa = "=1.0.19"
 log = { version = "=0.4.35", features = [

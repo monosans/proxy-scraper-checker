@@ -335,9 +335,13 @@ jobs:
         shell: bash
         run: |
           rustup component add llvm-tools --toolchain beta
+          # Symbol names spell each path segment as its length and its name.
+          filter=""
+          for name in tui ratatui crossterm tui_logger unicode_width unicode_segmentation ipdb maxminddb; do
+            filter+="${filter:+|}${#name}${name}"
+          done
           "$(rustc +beta --print sysroot)"/lib/rustlib/*/bin/llvm-profdata merge \
-            --no-function='(3tui|7ratatui|9crossterm|10tui_logger|17unicode_width|24unicode_segmentation|4ipdb|11maxminddb)' \
-            --output pgo/proxy-scraper-checker.profdata pgo/*.profraw
+            --no-function="(${filter})" --output pgo/proxy-scraper-checker.profdata pgo/*.profraw
           echo "RUSTFLAGS=-Cprofile-use=${GITHUB_WORKSPACE}/pgo/proxy-scraper-checker.profdata" >> "${GITHUB_ENV}"
       # The .<version> suffix links the gnu targets against that glibc: the
       # oldest one Rust supports on the target, so the binaries also start on

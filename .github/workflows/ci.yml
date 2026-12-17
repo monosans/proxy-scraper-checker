@@ -335,13 +335,25 @@ jobs:
         shell: bash
         run: |
           rustup component add llvm-tools --toolchain beta
+          llvm_profdata=("$(rustc +beta --print sysroot)"/lib/rustlib/*/bin/llvm-profdata)
+          "${llvm_profdata[@]}" merge --output pgo/unfiltered.profdata pgo/*.profraw
+          functions="$("${llvm_profdata[@]}" show --all-functions pgo/unfiltered.profdata)"
           # Symbol names spell each path segment as its length and its name.
           filter=""
           for name in tui ratatui crossterm tui_logger unicode_width unicode_segmentation ipdb maxminddb; do
+            if ! grep -q "${#name}${name}" <<< "${functions}"; then
+              echo "::error::The profile has no function of ${name}"
+              exit 1
+            fi
             filter+="${filter:+|}${#name}${name}"
           done
-          "$(rustc +beta --print sysroot)"/lib/rustlib/*/bin/llvm-profdata merge \
-            --no-function="(${filter})" --output pgo/proxy-scraper-checker.profdata pgo/*.profraw
+          "${llvm_profdata[@]}" merge --no-function="(${filter})" \
+            --output pgo/proxy-scraper-checker.profdata pgo/unfiltered.profdata
+          functions="$("${llvm_profdata[@]}" show --all-functions pgo/proxy-scraper-checker.profdata)"
+          if grep -E --max-count 20 "${filter}" <<< "${functions}"; then
+            echo "::error::The filter left these functions in the profile"
+            exit 1
+          fi
           echo "RUSTFLAGS=-Cprofile-use=${GITHUB_WORKSPACE}/pgo/proxy-scraper-checker.profdata" >> "${GITHUB_ENV}"
       # The .<version> suffix links the gnu targets against that glibc: the
       # oldest one Rust supports on the target, so the binaries also start on

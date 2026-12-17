@@ -75,6 +75,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "arm64-v8"
             pgo: true
             pgo-platform: linux/arm64
           - target: aarch64-unknown-linux-musl
@@ -121,6 +122,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "arm-v7"
             pgo: true
             pgo-platform: linux/arm/v7
           - target: armv7-unknown-linux-musleabi
@@ -146,6 +148,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "386"
             pgo: true
             pgo-platform: linux/386
           - target: i686-unknown-linux-musl
@@ -179,6 +182,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.32"
+            docker: "ppc64le"
             pgo: true
             pgo-platform: linux/ppc64le
           - target: powerpc64le-unknown-linux-musl
@@ -196,6 +200,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.29"
+            docker: "riscv64"
             pgo: true
             pgo-platform: linux/riscv64
           - target: riscv64gc-unknown-linux-musl
@@ -207,6 +212,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "s390x"
             # Under QEMU the instrumented build exits without writing a profile.
           # zig cc crashes compiling aws-lc for SPARC with optimizations on.
           - target: sparc64-unknown-linux-gnu
@@ -238,6 +244,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "amd64"
             pgo: true
           # aws-lc does not build for the x32 ABI.
           # - target: x86_64-unknown-linux-gnux32
@@ -357,8 +364,19 @@ jobs:
           name: proxy-scraper-checker-binary-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
+      # The Docker image logs to stdout and has no TUI, so it gets a build
+      # without one, with the same profile.
+      - if: ${{ matrix.docker }}
+        run: cargo +beta zigbuild --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked --target-dir target/docker
+      - if: ${{ matrix.docker }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docker-binary-${{ matrix.docker }}
+          path: target/docker/${{ matrix.target }}/release/${{ env.EXECUTABLE }}
+          if-no-files-found: error
   build-docker:
     needs:
+      - build
       - licenses
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -397,6 +415,12 @@ jobs:
             tag: "s390x"
             runner: ubuntu-26.04
             qemu: true
+          # The images ship the binaries of the build job. This one isn't
+          # pushed and keeps the Dockerfile's own build working.
+          - platform: "linux/amd64"
+            tag: "amd64-source"
+            runner: ubuntu-26.04
+            source: true
       fail-fast: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -405,12 +429,17 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: third-party-licenses
+      - if: ${{ !matrix.source }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: docker-binary-${{ matrix.tag }}
+          path: ${{ runner.temp }}/docker-binary
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: type=raw,value=${{ github.sha }}-${{ matrix.tag }}
-      - if: ${{ github.event_name != 'pull_request' }}
+      - if: ${{ github.event_name != 'pull_request' && !matrix.source }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
@@ -426,13 +455,15 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: false
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
+          build-args: ${{ !matrix.source && 'BINARY=release-binary' || '' }}
+          build-contexts: ${{ !matrix.source && format('release={0}/docker-binary', runner.temp) || '' }}
           context: .
           labels: ${{ steps.meta.outputs.labels }}
           platforms: ${{ matrix.platform }}
           provenance: false
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' && !matrix.source }}
           tags: ${{ steps.meta.outputs.tags }}
-      - if: ${{ github.event_name != 'pull_request' }}
+      - if: ${{ github.event_name != 'pull_request' && !matrix.source }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository }}

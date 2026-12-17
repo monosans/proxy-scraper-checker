@@ -1,5 +1,10 @@
 # syntax=docker.io/docker/dockerfile:1
 
+# The binary comes from the builder stage. BINARY=release-binary takes it from
+# a `release` build context instead, which CI uses for the binaries it built
+# with profile-guided optimization.
+ARG BINARY=builder
+
 # The builder runs natively on the build machine and cross-compiles for the
 # target platform, so images for other architectures do not have to be built
 # under QEMU emulation.
@@ -53,6 +58,14 @@ RUN --mount=source=src,target=src \
   && cp "target/${CARGO_BUILD_TARGET}/release/proxy-scraper-checker" .
 
 
+FROM scratch AS release-binary
+
+COPY --from=release --chmod=755 proxy-scraper-checker /app/
+
+
+FROM ${BINARY} AS binary
+
+
 FROM docker.io/debian:trixie-slim AS final
 
 WORKDIR /app
@@ -80,7 +93,7 @@ ENV HOME=/home/app
 
 COPY --link LICENSE* ./
 
-COPY --from=builder --link /app/proxy-scraper-checker .
+COPY --from=binary --link /app/proxy-scraper-checker .
 
 USER app
 

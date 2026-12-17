@@ -13,7 +13,7 @@ exe="$1"
 shift
 dir="$(mktemp -d)"
 # Git Bash on Windows would turn the subject into a path.
-if ! MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -keyout "${dir}/key.pem" \
+if ! MSYS2_ARG_CONV_EXCL=/CN= openssl req -x509 -newkey rsa:2048 -keyout "${dir}/key.pem" \
   -out "${dir}/cert.pem" -days 1 -nodes -subj "/CN=127.0.0.1" 2> "${dir}/openssl.log"; then
   cat "${dir}/openssl.log" >&2
   exit 1

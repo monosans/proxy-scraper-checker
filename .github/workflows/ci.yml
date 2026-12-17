@@ -207,8 +207,7 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
-            pgo: true
-            pgo-platform: linux/s390x
+            # Under QEMU the instrumented build exits without writing a profile.
           # zig cc crashes compiling aws-lc for SPARC with optimizations on.
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-26.04

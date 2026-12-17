@@ -299,8 +299,7 @@ jobs:
       - if: ${{ matrix.pgo-qemu }}
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends qemu-user
       # The musl builds are static and run under QEMU as they are. The gnu ones
-      # need a glibc of their architecture, and the runner's CA certificates,
-      # without which the program stops at startup.
+      # need a glibc of their architecture.
       - if: ${{ matrix.pgo }}
         shell: bash
         env:
@@ -317,8 +316,8 @@ jobs:
             .github/scripts/pgo_train.sh "${exe}" docker run --rm --platform "${PGO_PLATFORM}" \
               ${PGO_SECCOMP:+--security-opt "${PGO_SECCOMP}"} --user "$(id -u):$(id -g)" \
               --network host --volume "${PWD}:${PWD}" --workdir "${PWD}" \
-              --volume /etc/ssl/certs:/etc/ssl/certs:ro \
-              --env LLVM_PROFILE_FILE --env PROXY_SCRAPER_CHECKER_CONFIG docker.io/debian:trixie-slim
+              --env LLVM_PROFILE_FILE --env PROXY_SCRAPER_CHECKER_CONFIG --env SSL_CERT_FILE \
+              docker.io/debian:trixie-slim
           else
             .github/scripts/pgo_train.sh "${exe}" ${PGO_QEMU:+"${PGO_QEMU}"}
           fi

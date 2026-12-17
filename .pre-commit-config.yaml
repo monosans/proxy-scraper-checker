@@ -26,7 +26,7 @@ repos:
       - id: tombi-format
         exclude: ^.*Cargo.lock$
   - repo: https://github.com/oxc-project/mirrors-oxfmt
-    rev: e26be6468ac6a11f48ad516fa79f0b839cee3ae3 # frozen: v0.82.0
+    rev: 05d9cdd92c224fae6af61a7f24c454a5cea33467 # frozen: v0.83.0
     hooks:
       - id: oxfmt
         language: node

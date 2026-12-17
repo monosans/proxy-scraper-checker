@@ -398,7 +398,8 @@ fi
     head -n 1 | tr -d ,)"
   proxies_checked="${proxies_checked:-0}"
   if [ -f "$wl_out_dir/proxies/all.txt" ]; then
-    proxies_out="$(wc -l < "$wl_out_dir/proxies/all.txt" | tr -d ' ')"
+    # The last line has no newline, which wc -l would leave out.
+    proxies_out="$(grep -c "" "$wl_out_dir/proxies/all.txt")"
   else
     proxies_out=0
   fi

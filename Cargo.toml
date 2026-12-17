@@ -88,12 +88,12 @@ toml = { version = "=1.2.3", default-features = false, features = [
   "serde",
   "std",
 ] }
-tracing = { version = "=0.1.44", default-features = false, features = [
+tracing = { version = "=0.1.45", default-features = false, features = [
   "max_level_debug",
   "release_max_level_debug",
   "std",
 ] }
-tracing-subscriber = { version = "=0.3.23", features = ["parking_lot"] }
+tracing-subscriber = { version = "=0.3.24", features = ["parking_lot"] }
 tui-logger = { version = "=0.18.3", features = [
   "tracing-support",
 ], optional = true }

@@ -61,10 +61,7 @@ if (-not $py) { throw 'python not found, which PGO training needs' }
 $profiles = Join-Path (Get-Location).Path 'bench-pgo'
 if (Test-Path $profiles) { Remove-Item $profiles -Recurse -Force }
 
-# Profiles from a build that link.exe linked for ARM64 are malformed:
-# https://github.com/rust-lang/rust/issues/150123
 $env:RUSTFLAGS = '-Cprofile-generate'
-if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $env:RUSTFLAGS += ' -Clinker=rust-lld' }
 Write-Host "instrumented cargo $($buildArgs -join ' ')"
 & cargo @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "instrumented cargo build failed with exit code $LASTEXITCODE" }

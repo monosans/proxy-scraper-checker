@@ -273,192 +273,196 @@ function Start-LiveServer {
 # script deliberately does not: allocator_bench_matrix.py only ever emits the
 # variants for Linux allocators, so every Windows cell has exactly one
 # ("default") and the interleaving would be a no-op.
-foreach ($workload in $workloads) {
-  if ($workload -eq 'tls' -and -not (Start-TlsServer)) { continue }
-  if ($workload -eq 'live' -and -not (Start-LiveServer)) { continue }
-  # config.live.toml writes to .\out, the others to .\bench-out.
-  $outDir = if ($workload -eq 'live') { 'out' } else { 'bench-out' }
+# The servers must not outlive a repetition that throws.
+try {
+  foreach ($workload in $workloads) {
+    if ($workload -eq 'tls' -and -not (Start-TlsServer)) { continue }
+    if ($workload -eq 'live' -and -not (Start-LiveServer)) { continue }
+    # config.live.toml writes to .\out, the others to .\bench-out.
+    $outDir = if ($workload -eq 'live') { 'out' } else { 'bench-out' }
 
-  foreach ($allocEnv in $allocEnvs) {
-    $allocEnvName = $allocEnv.Split(':')[0]
-    $cellId = "$platform|$allocator|mt=$mt|$workload|$allocEnvName"
-    Write-Host "--- $cellId ---"
-    $rows = @()
+    foreach ($allocEnv in $allocEnvs) {
+      $allocEnvName = $allocEnv.Split(':')[0]
+      $cellId = "$platform|$allocator|mt=$mt|$workload|$allocEnvName"
+      Write-Host "--- $cellId ---"
+      $rows = @()
 
-    for ($i = 1; $i -le ($warmups + $reps); $i++) {
-      $psi = New-Object System.Diagnostics.ProcessStartInfo
-      $psi.FileName = $exe
-      $psi.UseShellExecute = $false
-      $psi.RedirectStandardOutput = $true
-      $psi.RedirectStandardError = $true
-      $psi.WorkingDirectory = (Get-Location).Path
-      $psi.EnvironmentVariables['PROXY_SCRAPER_CHECKER_CONFIG'] = "bench/config.$workload.toml"
-      # mimalloc reads MIMALLOC_* at process load, so allocator tuning is a
-      # run-time axis and needs no rebuild.
-      if ($allocEnv -ne $allocEnvName) {
-        foreach ($pair in ($allocEnv.Substring($allocEnvName.Length + 1) -split ' ')) {
-          if ($pair) {
-            $kv = $pair.Split('=', 2)
-            $psi.EnvironmentVariables[$kv[0]] = $kv[1]
+      for ($i = 1; $i -le ($warmups + $reps); $i++) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.WorkingDirectory = (Get-Location).Path
+        $psi.EnvironmentVariables['PROXY_SCRAPER_CHECKER_CONFIG'] = "bench/config.$workload.toml"
+        # mimalloc reads MIMALLOC_* at process load, so allocator tuning is a
+        # run-time axis and needs no rebuild.
+        if ($allocEnv -ne $allocEnvName) {
+          foreach ($pair in ($allocEnv.Substring($allocEnvName.Length + 1) -split ' ')) {
+            if ($pair) {
+              $kv = $pair.Split('=', 2)
+              $psi.EnvironmentVariables[$kv[0]] = $kv[1]
+            }
           }
         }
-      }
 
-      $hsBefore = 0
-      if ($workload -eq 'tls' -and (Test-Path 'bench-tls-handshakes.txt')) {
-        $hsBefore = [int](Get-Content 'bench-tls-handshakes.txt' -Raw).Trim()
-      }
+        $hsBefore = 0
+        if ($workload -eq 'tls' -and (Test-Path 'bench-tls-handshakes.txt')) {
+          $hsBefore = [int](Get-Content 'bench-tls-handshakes.txt' -Raw).Trim()
+        }
 
-      # See allocator_bench_unix.sh: a run with nothing to write leaves the
-      # previous output in place, which proxies_out would otherwise count.
-      foreach ($previous in "$outDir\proxies", "$outDir\proxies.json", "$outDir\proxies_pretty.json") {
-        if (Test-Path -LiteralPath $previous) {
-          Remove-Item -LiteralPath $previous -Recurse -Force
+        # See allocator_bench_unix.sh: a run with nothing to write leaves the
+        # previous output in place, which proxies_out would otherwise count.
+        foreach ($previous in "$outDir\proxies", "$outDir\proxies.json", "$outDir\proxies_pretty.json") {
+          if (Test-Path -LiteralPath $previous) {
+            Remove-Item -LiteralPath $previous -Recurse -Force
+          }
+        }
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $p = [System.Diagnostics.Process]::Start($psi)
+        # Drain both pipes concurrently; reading one to completion first
+        # deadlocks as soon as the other fills its buffer.
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
+        $p.WaitForExit()
+        $sw.Stop()
+
+        $handle = $p.Handle
+        $mem = New-Object Psapi+PROCESS_MEMORY_COUNTERS_EX
+        $mem.cb = [System.Runtime.InteropServices.Marshal]::SizeOf($mem)
+        if (-not [Psapi]::GetProcessMemoryInfo($handle, [ref]$mem, $mem.cb)) {
+          throw "GetProcessMemoryInfo failed: $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        }
+        $creation = 0; $exitT = 0; $kernel = 0; $user = 0
+        if (-not [Psapi]::GetProcessTimes($handle, [ref]$creation, [ref]$exitT, [ref]$kernel, [ref]$user)) {
+          throw "GetProcessTimes failed: $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        }
+
+        $exitCode = $p.ExitCode
+        $log = "bench-$workload-$allocEnvName-$i.log"
+        Set-Content -Path $log -Value ($stdout.Result + $stderr.Result) -Encoding utf8
+        $p.Dispose()
+
+        if ($exitCode -ne 0) {
+          Get-Content $log -Tail 40 | Write-Host
+          throw "rep $i of $cellId exited with $exitCode"
+        }
+
+        # 100 ns ticks -> ms.
+        $userMs = [int64]($user / 10000)
+        $sysMs = [int64]($kernel / 10000)
+        $wallMs = [int64]$sw.Elapsed.TotalMilliseconds
+        $peakRssKb = [int64]([uint64]$mem.PeakWorkingSetSize / 1kb)
+        $peakCommitKb = [int64]([uint64]$mem.PeakPagefileUsage / 1kb)
+
+        # Work-done counters, so a clean exit 0 that scraped nothing cannot pass
+        # as a measurement.
+        $checked = 0
+        # The log groups thousands with commas.
+        $m = [regex]::Match((Get-Content $log -Raw), 'Started checking ([\d,]+) proxies')
+        if ($m.Success) { $checked = [int]($m.Groups[1].Value -replace ',', '') }
+        $outFile = "$outDir\proxies\all.txt"
+        $outN = if (Test-Path $outFile) { @(Get-Content $outFile).Count } else { 0 }
+
+        # See the matching note in allocator_bench_unix.sh: config.rs clamps
+        # max_concurrent_checks to the fd limit it managed to obtain, which would
+        # change the workload without changing any recorded column.
+        if ((Get-Content $log -Raw) -match 'max_concurrent_checks config value is too high') {
+          Write-Host "::warning::$cellId rep ${i}: concurrency was clamped below the configured 512; this platform is not running the same workload"
+        }
+
+        # Per repetition, not just per job: see the matching note in
+        # allocator_bench_unix.sh. The counter flushes every 10, hence 1900.
+        if ($workload -eq 'tls') {
+          $hsAfter = 0
+          if (Test-Path 'bench-tls-handshakes.txt') {
+            $hsAfter = [int](Get-Content 'bench-tls-handshakes.txt' -Raw).Trim()
+          }
+          $hsDone = $hsAfter - $hsBefore
+          if ($hsDone -lt 1900) {
+            Write-Host "::warning::$cellId rep ${i} completed only $hsDone of 2000 handshakes, so this row measures failed connects, not TLS"
+          }
+        }
+
+        # tls shares the check guard: every one of its 2000 proxies must reach
+        # Proxy::check, and 0 means the corpus, the config or the local server is
+        # wrong rather than that the allocator was fast.
+        if (($workload -eq 'check' -or $workload -eq 'tls') -and $checked -eq 0) {
+          Get-Content $log -Tail 40 | Write-Host
+          throw "rep $i checked no proxies: corpus or config is wrong"
+        }
+        if ($workload -eq 'scrape' -and $outN -eq 0) {
+          Get-Content $log -Tail 40 | Write-Host
+          throw "rep $i wrote no proxies: corpus or config is wrong"
+        }
+        if ($workload -eq 'live' -and $outN -ne $liveWorking) {
+          Get-Content $log -Tail 40 | Write-Host
+          throw "rep $i found $outN working proxies, not $liveWorking"
+        }
+
+        if ($i -le $warmups) { continue }
+
+        # PageFaultCount is a single lifetime total that includes file-backed
+        # faults; it is NOT comparable to the Linux/macOS minor-fault column,
+        # hence the pf_kind discriminator.
+        $row = @($runId, $cellId, ($i - $warmups), $platform, 'msvc', $arch,
+          $cores, $toolchain, $allocator, $allocEnvName, $mt, $workload, $wallMs,
+          $userMs, $sysMs, $peakRssKb, $peakCommitKb, 'win_peak_commit', 0,
+          $mem.PageFaultCount, 'win_total', $exitCode, $checked, $outN, $exeSha,
+          'n/a', 4) -join "`t"
+        Add-Content -Path $results -Value $row -Encoding utf8
+        $rows += [pscustomobject]@{
+          wall = $wallMs; cpu = $userMs + $sysMs
+          rss  = $peakRssKb; commit = $peakCommitKb
         }
       }
 
-      $sw = [System.Diagnostics.Stopwatch]::StartNew()
-      $p = [System.Diagnostics.Process]::Start($psi)
-      # Drain both pipes concurrently; reading one to completion first
-      # deadlocks as soon as the other fills its buffer.
-      $stdout = $p.StandardOutput.ReadToEndAsync()
-      $stderr = $p.StandardError.ReadToEndAsync()
-      $p.WaitForExit()
-      $sw.Stop()
-
-      $handle = $p.Handle
-      $mem = New-Object Psapi+PROCESS_MEMORY_COUNTERS_EX
-      $mem.cb = [System.Runtime.InteropServices.Marshal]::SizeOf($mem)
-      if (-not [Psapi]::GetProcessMemoryInfo($handle, [ref]$mem, $mem.cb)) {
-        throw "GetProcessMemoryInfo failed: $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+      # Median rather than mean, MAD rather than stddev: with 5 reps a single
+      # descheduled run would drag a mean far enough to invent a difference.
+      # Wrapped because the summary is cosmetic: bench-results.tsv is the
+      # artifact the aggregate job reads, and a formatting bug must not discard
+      # a cell that already ran to completion.
+      try {
+      $summary = @("### $cellId", '',
+        "reps: $($rows.Count) &nbsp;&nbsp; cores: $cores &nbsp;&nbsp; rustc: $toolchain &nbsp;&nbsp; exe: $exeSha", '',
+        '| metric | median | MAD |', '| --- | ---: | ---: |')
+      foreach ($metric in @(
+          @{ n = 'wall ms'; v = @($rows.wall) },
+          @{ n = 'cpu ms (user+sys)'; v = @($rows.cpu) },
+          @{ n = 'peak RSS KB'; v = @($rows.rss) },
+          @{ n = 'peak commit KB'; v = @($rows.commit) })) {
+        $summary += "| $($metric.n) | $([int](Get-Median $metric.v)) | $([int](Get-Mad $metric.v)) |"
       }
-      $creation = 0; $exitT = 0; $kernel = 0; $user = 0
-      if (-not [Psapi]::GetProcessTimes($handle, [ref]$creation, [ref]$exitT, [ref]$kernel, [ref]$user)) {
-        throw "GetProcessTimes failed: $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
-      }
-
-      $exitCode = $p.ExitCode
-      $log = "bench-$workload-$allocEnvName-$i.log"
-      Set-Content -Path $log -Value ($stdout.Result + $stderr.Result) -Encoding utf8
-      $p.Dispose()
-
-      if ($exitCode -ne 0) {
-        Get-Content $log -Tail 40 | Write-Host
-        throw "rep $i of $cellId exited with $exitCode"
-      }
-
-      # 100 ns ticks -> ms.
-      $userMs = [int64]($user / 10000)
-      $sysMs = [int64]($kernel / 10000)
-      $wallMs = [int64]$sw.Elapsed.TotalMilliseconds
-      $peakRssKb = [int64]([uint64]$mem.PeakWorkingSetSize / 1kb)
-      $peakCommitKb = [int64]([uint64]$mem.PeakPagefileUsage / 1kb)
-
-      # Work-done counters, so a clean exit 0 that scraped nothing cannot pass
-      # as a measurement.
-      $checked = 0
-      # The log groups thousands with commas.
-      $m = [regex]::Match((Get-Content $log -Raw), 'Started checking ([\d,]+) proxies')
-      if ($m.Success) { $checked = [int]($m.Groups[1].Value -replace ',', '') }
-      $outFile = "$outDir\proxies\all.txt"
-      $outN = if (Test-Path $outFile) { @(Get-Content $outFile).Count } else { 0 }
-
-      # See the matching note in allocator_bench_unix.sh: config.rs clamps
-      # max_concurrent_checks to the fd limit it managed to obtain, which would
-      # change the workload without changing any recorded column.
-      if ((Get-Content $log -Raw) -match 'max_concurrent_checks config value is too high') {
-        Write-Host "::warning::$cellId rep ${i}: concurrency was clamped below the configured 512; this platform is not running the same workload"
-      }
-
-      # Per repetition, not just per job: see the matching note in
-      # allocator_bench_unix.sh. The counter flushes every 10, hence 1900.
-      if ($workload -eq 'tls') {
-        $hsAfter = 0
-        if (Test-Path 'bench-tls-handshakes.txt') {
-          $hsAfter = [int](Get-Content 'bench-tls-handshakes.txt' -Raw).Trim()
-        }
-        $hsDone = $hsAfter - $hsBefore
-        if ($hsDone -lt 1900) {
-          Write-Host "::warning::$cellId rep ${i} completed only $hsDone of 2000 handshakes, so this row measures failed connects, not TLS"
-        }
-      }
-
-      # tls shares the check guard: every one of its 2000 proxies must reach
-      # Proxy::check, and 0 means the corpus, the config or the local server is
-      # wrong rather than that the allocator was fast.
-      if (($workload -eq 'check' -or $workload -eq 'tls') -and $checked -eq 0) {
-        Get-Content $log -Tail 40 | Write-Host
-        throw "rep $i checked no proxies: corpus or config is wrong"
-      }
-      if ($workload -eq 'scrape' -and $outN -eq 0) {
-        Get-Content $log -Tail 40 | Write-Host
-        throw "rep $i wrote no proxies: corpus or config is wrong"
-      }
-      if ($workload -eq 'live' -and $outN -ne $liveWorking) {
-        Get-Content $log -Tail 40 | Write-Host
-        throw "rep $i found $outN working proxies, not $liveWorking"
-      }
-
-      if ($i -le $warmups) { continue }
-
-      # PageFaultCount is a single lifetime total that includes file-backed
-      # faults; it is NOT comparable to the Linux/macOS minor-fault column,
-      # hence the pf_kind discriminator.
-      $row = @($runId, $cellId, ($i - $warmups), $platform, 'msvc', $arch,
-        $cores, $toolchain, $allocator, $allocEnvName, $mt, $workload, $wallMs,
-        $userMs, $sysMs, $peakRssKb, $peakCommitKb, 'win_peak_commit', 0,
-        $mem.PageFaultCount, 'win_total', $exitCode, $checked, $outN, $exeSha,
-        'n/a', 4) -join "`t"
-      Add-Content -Path $results -Value $row -Encoding utf8
-      $rows += [pscustomobject]@{
-        wall = $wallMs; cpu = $userMs + $sysMs
-        rss  = $peakRssKb; commit = $peakCommitKb
+      $summary += ''
+      ($summary -join "`n") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+      } catch {
+        Write-Host "::warning::summary failed for $cellId ($($_.Exception.Message)); results are still in $results"
       }
     }
 
-    # Median rather than mean, MAD rather than stddev: with 5 reps a single
-    # descheduled run would drag a mean far enough to invent a difference.
-    # Wrapped because the summary is cosmetic: bench-results.tsv is the
-    # artifact the aggregate job reads, and a formatting bug must not discard
-    # a cell that already ran to completion.
-    try {
-    $summary = @("### $cellId", '',
-      "reps: $($rows.Count) &nbsp;&nbsp; cores: $cores &nbsp;&nbsp; rustc: $toolchain &nbsp;&nbsp; exe: $exeSha", '',
-      '| metric | median | MAD |', '| --- | ---: | ---: |')
-    foreach ($metric in @(
-        @{ n = 'wall ms'; v = @($rows.wall) },
-        @{ n = 'cpu ms (user+sys)'; v = @($rows.cpu) },
-        @{ n = 'peak RSS KB'; v = @($rows.rss) },
-        @{ n = 'peak commit KB'; v = @($rows.commit) })) {
-      $summary += "| $($metric.n) | $([int](Get-Median $metric.v)) | $([int](Get-Mad $metric.v)) |"
+    if ($workload -eq 'tls') {
+      # See the matching note in allocator_bench_unix.sh: proxies_checked is
+      # logged before the first check, so it cannot distinguish 2000 handshakes
+      # from 2000 refused connects. The server counts, not the measured process.
+      $handshakes = 0
+      if (Test-Path 'bench-tls-handshakes.txt') {
+        $handshakes = [int](Get-Content 'bench-tls-handshakes.txt' -Raw).Trim()
+      }
+      $expected = ($warmups + $reps) * 2000 * $allocEnvs.Count
+      # 99%, not 50%: see the matching note in allocator_bench_unix.sh.
+      if ($handshakes -lt ($expected * 0.99)) {
+        Write-Host "::warning::tls workload completed only $handshakes handshakes, expected about $expected, so those rows measure failed connects, not TLS"
+      }
+      else {
+        Write-Host "tls workload: $handshakes handshakes (expected ~$expected)"
+      }
+      Stop-TlsServer
     }
-    $summary += ''
-    ($summary -join "`n") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
-    } catch {
-      Write-Host "::warning::summary failed for $cellId ($($_.Exception.Message)); results are still in $results"
-    }
+    if ($workload -eq 'live') { Stop-LiveServer }
   }
-
-  if ($workload -eq 'tls') {
-    # See the matching note in allocator_bench_unix.sh: proxies_checked is
-    # logged before the first check, so it cannot distinguish 2000 handshakes
-    # from 2000 refused connects. The server counts, not the measured process.
-    $handshakes = 0
-    if (Test-Path 'bench-tls-handshakes.txt') {
-      $handshakes = [int](Get-Content 'bench-tls-handshakes.txt' -Raw).Trim()
-    }
-    $expected = ($warmups + $reps) * 2000 * $allocEnvs.Count
-    # 99%, not 50%: see the matching note in allocator_bench_unix.sh.
-    if ($handshakes -lt ($expected * 0.99)) {
-      Write-Host "::warning::tls workload completed only $handshakes handshakes, expected about $expected, so those rows measure failed connects, not TLS"
-    }
-    else {
-      Write-Host "tls workload: $handshakes handshakes (expected ~$expected)"
-    }
-    Stop-TlsServer
-  }
-  if ($workload -eq 'live') { Stop-LiveServer }
 }
-
-Stop-TlsServer
-Stop-LiveServer
+finally {
+  Stop-TlsServer
+  Stop-LiveServer
+}

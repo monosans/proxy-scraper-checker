@@ -32,6 +32,8 @@ quiet openssl x509 -req -days 1 -in "${dir}/ca.csr" -signkey "${dir}/ca.key" \
 quiet openssl req -new -key "${dir}/site.key" -subj /CN=127.0.0.1 -out "${dir}/site.csr"
 quiet openssl x509 -req -days 1 -in "${dir}/site.csr" -CA "${dir}/ca.pem" -CAkey "${dir}/ca.key" \
   -set_serial 1 -extfile "${dir}/site.ext" -out "${dir}/site.pem"
+# Where the CA is trusted machine-wide, nobody can sign anything else with it.
+rm "${dir}/ca.key"
 case "$(uname -s)" in
   Darwin)
     sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \

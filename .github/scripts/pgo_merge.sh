@@ -22,7 +22,7 @@ llvm_profdata=("$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-profdata)
 functions="$("${llvm_profdata[@]}" show --all-functions "${out}.unfiltered")"
 names=(ipdb maxminddb)
 if "${tui}"; then
-  names+=(tui ratatui crossterm tui_logger unicode_width unicode_segmentation)
+  names+=(tui ratatui ratatui_core ratatui_crossterm ratatui_widgets crossterm tui_logger unicode_width unicode_segmentation)
 fi
 # Symbol names spell each path segment as its length and its name.
 filter=""

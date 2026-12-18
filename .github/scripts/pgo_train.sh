@@ -55,13 +55,19 @@ for port in 18443 18444; do
   exit 1
 done
 
+touch "${dir}/start"
 for workload in check scrape tls live; do
   echo "::group::${workload}"
   PROXY_SCRAPER_CHECKER_CONFIG="bench/config.${workload}.toml" "$@" "${exe}"
   echo "::endgroup::"
 done
 # Every working proxy of bench/live_server.py has to pass, or the profile
-# never saw a successful check.
+# never saw a successful check. A run that saves nothing leaves earlier results
+# in place, so they have to be newer than the training.
+if [[ ! out/proxies/all.txt -nt "${dir}/start" ]]; then
+  echo "The live workload saved no proxies" >&2
+  exit 1
+fi
 working="$(grep -c '' out/proxies/all.txt)"
 if ((working != 300)); then
   echo "The live workload found ${working} working proxies, not 300" >&2

@@ -38,15 +38,28 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// auto-allocator replaces the system allocator only where that measurably
-// lowers peak RSS. On glibc, musl and x86_64 Windows the system allocator had
-// the lowest peak RSS, also against jemalloc and mimalloc tuned for memory, and
-// neither saved significant CPU. FreeBSD and NetBSD ship jemalloc as their libc
-// allocator already, and Android ships Scudo (jemalloc on low-memory devices).
+// auto-allocator replaces the system allocator where that measurably lowers
+// peak RSS or CPU time without a large cost in the other. On glibc and x86_64
+// Windows the system allocator had the lowest peak RSS, also against jemalloc
+// and mimalloc tuned for memory, and they saved at most 5% CPU while scrape
+// got 9-20% slower. FreeBSD and NetBSD ship jemalloc as their libc allocator
+// already, and Android ships Scudo (jemalloc on low-memory devices).
 
 // macOS: 12-58% lower peak RSS than libmalloc, and the override also takes over
 // malloc for the C dependencies (aws-lc).
-#[cfg(all(feature = "auto-allocator", target_os = "macos"))]
+//
+// musl on x86_64 and aarch64: 8-22% less CPU than mallocng on check, live and
+// tls, for 2-14% more peak RSS there and about 10 MiB more on scrape, which
+// also takes more CPU. On aarch64 it's built for 64 KiB pages (.cargo/config.toml),
+// so it runs on 16 and 64 KiB page kernels too. The other musl targets weren't
+// measured and keep mallocng.
+#[cfg(all(
+    feature = "auto-allocator",
+    any(
+        target_os = "macos",
+        all(target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64"))
+    )
+))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator_auto::Jemalloc = tikv_jemallocator_auto::Jemalloc;
 

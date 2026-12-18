@@ -28,7 +28,7 @@ import os
 # (label, runner, wrapper, os_family). The wrapper picks the workflow step:
 # `native` runs the bench script on the runner, `alpine` runs it in a musl
 # container, and `xenial` builds the release-style binary (glibc 2.17 through
-# cargo-zigbuild) on the runner and runs it in an Ubuntu 16.04 container.
+# cargo-portable) on the runner and runs it in an Ubuntu 16.04 container.
 #
 # The xenial rows exist because the runners only show what the newest systems
 # do. musl is linked statically and macOS gets jemalloc, so neither depends on

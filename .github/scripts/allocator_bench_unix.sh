@@ -20,10 +20,9 @@
 #   WARMUPS            discarded leading repetitions (default 1)
 #   BENCH_PHASE        all (default) | build | run, so a wrapper can build on
 #                      the runner and measure somewhere else
-#   BENCH_CARGO        cargo subcommand that builds (default "build"; the xenial
-#                      wrapper uses "zigbuild")
-#   BENCH_TARGET       --target to build for, glibc suffix included (default:
-#                      the host)
+#   BENCH_CARGO        cargo subcommand that builds, split on spaces (default
+#                      "build"; the xenial wrapper uses "portable build")
+#   BENCH_TARGET       --target to build for (default: the host)
 #   BENCH_TOOLCHAIN    rustc version to record when rustc is not on PATH
 #
 # Workloads and tuning variants are loops inside the job, not matrix axes:
@@ -62,15 +61,15 @@ if [ "$TOKIO_MULTI_THREAD" = "true" ]; then
   features="${features:+$features,}tokio-multi-thread"
 fi
 
-build_args=("$BENCH_CARGO" --release --locked)
+read -ra build_args <<< "$BENCH_CARGO"
+build_args+=(--release --locked)
 [ -n "$no_default" ] && build_args+=("$no_default")
 [ -n "$features" ] && build_args+=(--features "$features")
 [ -n "$BENCH_TARGET" ] && build_args+=(--target "$BENCH_TARGET")
 
 # The Alpine wrapper redirects CARGO_TARGET_DIR so the container's root-owned
-# artifacts stay out of the runner's ./target. cargo-zigbuild leaves the glibc
-# suffix out of the directory name.
-exe="${CARGO_TARGET_DIR:-target}/${BENCH_TARGET:+${BENCH_TARGET%%.*}/}release/proxy-scraper-checker"
+# artifacts stay out of the runner's ./target.
+exe="${CARGO_TARGET_DIR:-target}/${BENCH_TARGET:+${BENCH_TARGET}/}release/proxy-scraper-checker"
 
 # Built like the releases, with profile-guided optimization: an instrumented
 # build of the same features runs the training workloads first. The allocator

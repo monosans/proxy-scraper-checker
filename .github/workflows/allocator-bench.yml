@@ -56,10 +56,8 @@ jobs:
       REPS: ${{ inputs.reps }}
       WARMUPS: ${{ inputs.warmups }}
       RUN_ID: ${{ github.run_id }}
-      # renovate: datasource=pypi depName=cargo-zigbuild
-      CARGO_ZIGBUILD_VERSION: 0.25.0
-      # renovate: datasource=pypi depName=ziglang
-      ZIG_VERSION: 0.17.1
+      # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
+      CARGO_PORTABLE_VERSION: 0.7.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -82,22 +80,12 @@ jobs:
       - if: ${{ matrix.cell.wrapper == 'native' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./.github/scripts/allocator_bench_windows.ps1
-      # The same cargo-zigbuild and zig as the release builds in ci.yml.
+      # The same cargo-portable as the release builds in ci.yml.
       - if: ${{ matrix.cell.wrapper == 'xenial' }}
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        uses: messense/setup-cargo-portable@50060d1451cba7ab988ffee5b792d51bda57d1e9 # v1
         with:
-          enable-cache: false
-      - if: ${{ matrix.cell.wrapper == 'xenial' }}
-        run: |
-          uv tool install --exclude-newer '3 days' "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" --with "ziglang==${ZIG_VERSION}"
-          echo "CARGO_ZIGBUILD_PYTHON_PATH=$(uv tool dir)/cargo-zigbuild/bin/python" >> "${GITHUB_ENV}"
-      # The instrumented build needs rustc's bare `-u __llvm_profile_runtime`
-      # turned into a linker flag zig accepts. rust-cross/cargo-zigbuild#532 does
-      # that, and no release has it yet.
-      - if: ${{ matrix.cell.wrapper == 'xenial' }}
-        run: |
-          CARGO_BUILD_WARNINGS=allow cargo +beta install --git https://github.com/rust-cross/cargo-zigbuild --rev af4d5028340396cdc7871fb8c3c1670dd13d55af --locked --root "${RUNNER_TEMP}/zb" cargo-zigbuild
-          echo "${RUNNER_TEMP}/zb/bin" >> "${GITHUB_PATH}"
+          version: ${{ env.CARGO_PORTABLE_VERSION }}
+          clang: "false"
       - if: ${{ matrix.cell.wrapper == 'xenial' }}
         shell: bash
         run: bash .github/scripts/allocator_bench_xenial.sh

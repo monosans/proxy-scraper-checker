@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Old-glibc wrapper: builds the binary the way releases are built (cargo-zigbuild
+# Old-glibc wrapper: builds the binary the way releases are built (cargo-portable
 # against glibc 2.17) on the runner, then measures it inside Ubuntu 16.04, whose
 # glibc 2.23 has no malloc tcache. The kernel is the runner's either way, so the
 # libc is the only thing that differs from the ubuntu-26.04 rows.
 #
-# Expects cargo-zigbuild on PATH and uv on PATH (the workflow installs both).
+# Expects cargo-portable and uv on PATH (the workflow installs both).
 set -euo pipefail
 
-target="$(uname -m)-unknown-linux-gnu.2.17"
+target="$(uname -m)-unknown-linux-gnu"
 
-BENCH_PHASE=build BENCH_CARGO=zigbuild BENCH_TARGET="$target" \
+BENCH_PHASE=build BENCH_CARGO="portable build" BENCH_TARGET="$target" \
   bash .github/scripts/allocator_bench_unix.sh
 
 # uv supplies a current Python for bench/tls_server.py, which needs 3.7+ while

@@ -286,11 +286,11 @@ jobs:
           uv tool install --exclude-newer '3 days' "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" --with "ziglang==${ZIG_VERSION}"
           echo "CARGO_ZIGBUILD_PYTHON_PATH=$(uv tool dir)/cargo-zigbuild/bin/python" >> "${GITHUB_ENV}"
       # The instrumented build needs rustc's bare `-u __llvm_profile_runtime`
-      # turned into a linker flag zig accepts, which only cargo-zigbuild with
-      # rust-cross/cargo-zigbuild#532 does.
+      # turned into a linker flag zig accepts. rust-cross/cargo-zigbuild#532 does
+      # that, and no release has it yet.
       - if: ${{ matrix.pgo && matrix.builder == 'zigbuild' }}
         run: |
-          CARGO_BUILD_WARNINGS=allow cargo +beta install --git https://github.com/monosans/cargo-zigbuild --rev 3c90f88a062c0065ad4e9aabf14757697972ac70 --locked --root "${RUNNER_TEMP}/zb" cargo-zigbuild
+          CARGO_BUILD_WARNINGS=allow cargo +beta install --git https://github.com/rust-cross/cargo-zigbuild --rev af4d5028340396cdc7871fb8c3c1670dd13d55af --locked --root "${RUNNER_TEMP}/zb" cargo-zigbuild
           echo "${RUNNER_TEMP}/zb/bin" >> "${GITHUB_PATH}"
       # Profile-guided optimization: an instrumented build runs the bench
       # workloads, and the release build below is compiled with the profile it

@@ -49,10 +49,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // malloc for the C dependencies (aws-lc).
 //
 // musl on x86_64 and aarch64: 8-22% less CPU than mallocng on check, live and
-// tls, for 2-14% more peak RSS there and about 10 MiB more on scrape, which
-// also takes more CPU. On aarch64 it's built for 64 KiB pages (.cargo/config.toml),
-// so it runs on 16 and 64 KiB page kernels too. The other musl targets weren't
-// measured and keep mallocng.
+// tls. Returning freed pages at once (.cargo/config.toml) keeps its peak RSS
+// within 8% of mallocng's, against 40% more on scrape without it. On aarch64
+// it's built for 64 KiB pages, so it runs on 16 and 64 KiB page kernels too.
+// The other musl targets weren't measured and keep mallocng.
 #[cfg(all(
     feature = "auto-allocator",
     any(

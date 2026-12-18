@@ -39,20 +39,23 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // auto-allocator replaces the system allocator where that measurably lowers
-// peak RSS or CPU time without a large cost in the other. On glibc and x86_64
-// Windows the system allocator had the lowest peak RSS, also against jemalloc
-// and mimalloc tuned for memory, and they saved at most 5% CPU while scrape
-// got 9-20% slower. FreeBSD and NetBSD ship jemalloc as their libc allocator
-// already, and Android ships Scudo (jemalloc on low-memory devices).
+// peak RSS or CPU time without a large cost in the other, each allocator built
+// with its own PGO profile. On glibc the system allocator had the lowest peak
+// RSS: jemalloc returning freed pages at once took 2-15% more for at most 6%
+// less CPU (and 10% more on scrape on aarch64), mimalloc without transparent
+// huge pages 19-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-12%
+// more for 0-7% less CPU, within the runners' noise. FreeBSD and NetBSD ship
+// jemalloc as their libc allocator already, and Android ships Scudo (jemalloc
+// on low-memory devices).
 
 // macOS: 12-58% lower peak RSS than libmalloc, and the override also takes over
 // malloc for the C dependencies (aws-lc).
 //
 // musl on x86_64 and aarch64: 8-22% less CPU than mallocng on check, live and
-// tls, for 2-14% more peak RSS there and about 10 MiB more on scrape, which
-// also takes more CPU. On aarch64 it's built for 64 KiB pages (.cargo/config.toml),
-// so it runs on 16 and 64 KiB page kernels too. The other musl targets weren't
-// measured and keep mallocng.
+// tls. Returning freed pages at once (.cargo/config.toml) keeps its peak RSS
+// within 8% of mallocng's, against 40% more on scrape without it. On aarch64
+// it's built for 64 KiB pages, so it runs on 16 and 64 KiB page kernels too.
+// The other musl targets weren't measured and keep mallocng.
 #[cfg(all(
     feature = "auto-allocator",
     any(

@@ -231,11 +231,11 @@ jobs:
             glibc: "2.17"
             docker: "s390x"
             # Under QEMU the instrumented build exits without writing a profile.
-          # cargo-portable has no SPARC.
+          # cargo-portable has no SPARC, and zig cc crashes compiling aws-lc for
+          # it with optimizations on.
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: zigbuild
-            glibc: "2.23"
+            builder: cross
           - target: sparcv9-sun-solaris
             runner: ubuntu-26.04
             builder: cross

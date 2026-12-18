@@ -37,27 +37,34 @@ jobs:
       # renovate: datasource=pypi depName=ziglang
       ZIG_VERSION: 0.17.1
       RUST_TARGET: ${{ matrix.target }}
+      GLIBC_SUFFIX: ${{ matrix.glibc && format('.{0}', matrix.glibc) || '' }}
+      EXECUTABLE: ${{ matrix.executable || 'proxy-scraper-checker' }}
     strategy:
       matrix:
         include:
           - target: aarch64-apple-darwin
             runner: macos-26
             builder: cargo
+            pgo: true
           - target: aarch64-pc-windows-msvc
             runner: windows-11-vs2026-arm
             builder: cargo
             executable: proxy-scraper-checker.exe
+            pgo: true
           - target: i686-pc-windows-msvc
             runner: windows-2025
             builder: cargo
             executable: proxy-scraper-checker.exe
+            pgo: true
           - target: x86_64-apple-darwin
             runner: macos-26-intel
             builder: cargo
+            pgo: true
           - target: x86_64-pc-windows-msvc
             runner: windows-2025
             builder: cargo
             executable: proxy-scraper-checker.exe
+            pgo: true
           - target: aarch64-linux-android
             runner: ubuntu-26.04
             builder: cross
@@ -68,9 +75,14 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "arm64-v8"
+            pgo: true
+            pgo-platform: linux/arm64
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+            pgo: true
+            pgo-platform: linux/arm64
           - target: arm-linux-androideabi
             runner: ubuntu-26.04
             builder: cross
@@ -78,10 +90,14 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            pgo: true
+            pgo-platform: linux/arm/v5
           - target: arm-unknown-linux-gnueabihf
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            pgo: true
+            pgo-platform: linux/arm/v7
           - target: arm-unknown-linux-musleabi
             runner: ubuntu-26.04
             builder: zigbuild
@@ -106,6 +122,9 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "arm-v7"
+            pgo: true
+            pgo-platform: linux/arm/v7
           - target: armv7-unknown-linux-musleabi
             runner: ubuntu-26.04
             builder: zigbuild
@@ -129,6 +148,9 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "386"
+            pgo: true
+            pgo-platform: linux/386
           - target: i686-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
@@ -139,6 +161,8 @@ jobs:
           - target: loongarch64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+            pgo: true
+            pgo-platform: linux/loong64
           # zig ships no glibc for 32-bit and big-endian 64-bit PowerPC.
           - target: powerpc-unknown-linux-gnu
             runner: ubuntu-26.04
@@ -149,30 +173,47 @@ jobs:
           - target: powerpc64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+            pgo: true
+            # QEMU's Docker images leave out big-endian ppc64, so Ubuntu's runs it.
+            pgo-qemu: qemu-ppc64
           # aws-lc links against the IEEE 128-bit long double symbols that
           # glibc added in 2.32.
           - target: powerpc64le-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.32"
+            docker: "ppc64le"
+            pgo: true
+            pgo-platform: linux/ppc64le
           - target: powerpc64le-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+            pgo: true
+            pgo-platform: linux/ppc64le
           - target: riscv64a23-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.39"
+            pgo: true
+            pgo-platform: linux/riscv64
           - target: riscv64gc-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.29"
+            docker: "riscv64"
+            pgo: true
+            pgo-platform: linux/riscv64
           - target: riscv64gc-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+            pgo: true
+            pgo-platform: linux/riscv64
           - target: s390x-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "s390x"
+            # Under QEMU the instrumented build exits without writing a profile.
           # zig cc crashes compiling aws-lc for SPARC with optimizations on.
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-26.04
@@ -203,6 +244,8 @@ jobs:
             runner: ubuntu-26.04
             builder: zigbuild
             glibc: "2.17"
+            docker: "amd64"
+            pgo: true
           # aws-lc does not build for the x32 ABI.
           # - target: x86_64-unknown-linux-gnux32
           #   runner: ubuntu-26.04
@@ -211,6 +254,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: zigbuild
+            pgo: true
           - target: x86_64-unknown-netbsd
             runner: ubuntu-26.04
             builder: zigbuild
@@ -241,13 +285,70 @@ jobs:
         run: |
           uv tool install --exclude-newer '3 days' "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" --with "ziglang==${ZIG_VERSION}"
           echo "CARGO_ZIGBUILD_PYTHON_PATH=$(uv tool dir)/cargo-zigbuild/bin/python" >> "${GITHUB_ENV}"
+      # The instrumented build needs rustc's bare `-u __llvm_profile_runtime`
+      # turned into a linker flag zig accepts, which only cargo-zigbuild with
+      # rust-cross/cargo-zigbuild#532 does.
+      - if: ${{ matrix.pgo && matrix.builder == 'zigbuild' }}
+        run: |
+          CARGO_BUILD_WARNINGS=allow cargo +beta install --git https://github.com/monosans/cargo-zigbuild --rev 3c90f88a062c0065ad4e9aabf14757697972ac70 --locked --root "${RUNNER_TEMP}/zb" cargo-zigbuild
+          echo "${RUNNER_TEMP}/zb/bin" >> "${GITHUB_PATH}"
+      # Profile-guided optimization: an instrumented build runs the bench
+      # workloads, and the release build below is compiled with the profile it
+      # records.
+      - if: ${{ matrix.pgo && matrix.builder == 'zigbuild' }}
+        run: cargo +beta zigbuild --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
+        env:
+          RUSTFLAGS: -Cprofile-generate
+      - if: ${{ matrix.pgo && matrix.builder == 'cargo' }}
+        run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
+        shell: bash
+        env:
+          # Profiles from a build that link.exe linked for ARM64 are malformed:
+          # https://github.com/rust-lang/rust/issues/150123
+          RUSTFLAGS: -Cprofile-generate${{ matrix.target == 'aarch64-pc-windows-msvc' && ' -Clinker=rust-lld' || '' }}
+      - if: ${{ matrix.pgo-platform }}
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - if: ${{ matrix.pgo-qemu }}
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends qemu-user
+      # The musl builds are static and run under QEMU as they are. The gnu ones
+      # need a glibc of their architecture, in a container that can write only
+      # the output and the profiles, not the sources of the final build.
+      - if: ${{ matrix.pgo }}
+        shell: bash
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+          PGO_PLATFORM: ${{ matrix.pgo-platform }}
+          PGO_QEMU: ${{ matrix.pgo-qemu }}
+          # Docker 29.4.2 on the runners blocks socketcall, which 32-bit x86
+          # glibc makes sockets with: https://github.com/moby/moby/issues/52506
+          PGO_SECCOMP: ${{ matrix.target == 'i686-unknown-linux-gnu' && 'seccomp=unconfined' || '' }}
+          PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        run: |
+          exe="target/${RUST_TARGET}/release/${EXECUTABLE}"
+          if [[ -n "${PGO_PLATFORM}" && "${RUST_TARGET}" == *-gnu* ]]; then
+            mkdir -p out pgo
+            .github/scripts/pgo_train.sh "${exe}" docker run --rm --platform "${PGO_PLATFORM}" \
+              ${PGO_SECCOMP:+--security-opt "${PGO_SECCOMP}"} --user "$(id -u):$(id -g)" \
+              --network host --volume "${PWD}:${PWD}:ro" --volume "${PWD}/out:${PWD}/out" \
+              --volume "${PWD}/pgo:${PWD}/pgo" --workdir "${PWD}" \
+              --env LLVM_PROFILE_FILE --env PROXY_SCRAPER_CHECKER_CONFIG --env SSL_CERT_FILE \
+              docker.io/debian:trixie-slim
+          else
+            .github/scripts/pgo_train.sh "${exe}" ${PGO_QEMU:+"${PGO_QEMU}"}
+          fi
+      - if: ${{ matrix.pgo }}
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: beta
+        run: |
+          rustup component add llvm-tools
+          .github/scripts/pgo_merge.sh --tui pgo/proxy-scraper-checker.profdata pgo/*.profraw
+          echo "RUSTFLAGS=-Cprofile-use=${GITHUB_WORKSPACE}/pgo/proxy-scraper-checker.profdata" >> "${GITHUB_ENV}"
       # The .<version> suffix links the gnu targets against that glibc: the
       # oldest one Rust supports on the target, so the binaries also start on
       # old distributions.
       - if: ${{ matrix.builder == 'zigbuild' }}
         run: cargo +beta zigbuild --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
-        env:
-          GLIBC_SUFFIX: ${{ matrix.glibc && format('.{0}', matrix.glibc) || '' }}
       - if: ${{ matrix.builder == 'cargo' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash
@@ -263,15 +364,24 @@ jobs:
       - run: mv LICENSE-THIRD-PARTY dist/
       - run: mv "target/${RUST_TARGET}/release/${EXECUTABLE}" dist/
         shell: bash
-        env:
-          EXECUTABLE: ${{ matrix.executable || 'proxy-scraper-checker' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: proxy-scraper-checker-binary-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
+      # The Docker image logs to stdout and has no TUI, so it gets a build
+      # without one, with the same profile.
+      - if: ${{ matrix.docker }}
+        run: cargo +beta zigbuild --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked --target-dir target/docker
+      - if: ${{ matrix.docker }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docker-binary-${{ matrix.docker }}
+          path: target/docker/${{ matrix.target }}/release/${{ env.EXECUTABLE }}
+          if-no-files-found: error
   build-docker:
     needs:
+      - build
       - licenses
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -310,6 +420,12 @@ jobs:
             tag: "s390x"
             runner: ubuntu-26.04
             qemu: true
+          # The images ship the binaries of the build job. This one isn't
+          # pushed and keeps the Dockerfile's own build working.
+          - platform: "linux/amd64"
+            tag: "amd64-source"
+            runner: ubuntu-26.04
+            source: true
       fail-fast: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -318,12 +434,17 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: third-party-licenses
+      - if: ${{ !matrix.source }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: docker-binary-${{ matrix.tag }}
+          path: ${{ runner.temp }}/docker-binary
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: type=raw,value=${{ github.sha }}-${{ matrix.tag }}
-      - if: ${{ github.event_name != 'pull_request' }}
+      - if: ${{ github.event_name != 'pull_request' && !matrix.source }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
@@ -339,13 +460,15 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: false
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
+          build-args: ${{ !matrix.source && 'BINARY=release-binary' || '' }}
+          build-contexts: ${{ !matrix.source && format('release={0}/docker-binary', runner.temp) || '' }}
           context: .
           labels: ${{ steps.meta.outputs.labels }}
           platforms: ${{ matrix.platform }}
           provenance: false
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' && !matrix.source }}
           tags: ${{ steps.meta.outputs.tags }}
-      - if: ${{ github.event_name != 'pull_request' }}
+      - if: ${{ github.event_name != 'pull_request' && !matrix.source }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository }}

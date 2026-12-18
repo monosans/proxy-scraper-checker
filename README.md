@@ -184,7 +184,7 @@ Pre-built archives are produced by CI from the latest commit on `main` and publi
    cd ~/proxy-scraper-checker && ./proxy-scraper-checker
    ```
 
-The script picks the right archive by itself. To fetch one by hand, match the output of `getprop ro.product.cpu.abi`:
+It runs on Android 5.0 and newer. The script picks the right archive by itself. To fetch one by hand, match the output of `getprop ro.product.cpu.abi`:
 
 | `getprop ro.product.cpu.abi` | Download                                                                            |
 | ---------------------------- | ----------------------------------------------------------------------------------- |
@@ -206,7 +206,7 @@ The script picks the right archive by itself. To fetch one by hand, match the ou
 <details>
 <summary>FreeBSD</summary>
 
-1. Run `uname -m` and download the archive from the matching row:
+1. Run `uname -m` and download the archive from the matching row. It needs FreeBSD 14 or newer.
 
    | Processor           | `uname -m` | Download                            |
    | ------------------- | ---------- | ----------------------------------- |
@@ -233,7 +233,7 @@ The script picks the right archive by itself. To fetch one by hand, match the ou
 <details>
 <summary>NetBSD</summary>
 
-1. Download [the 64-bit x86 archive][x86_64-unknown-netbsd]. It needs NetBSD 10 or newer.
+1. Download [the 64-bit x86 archive][x86_64-unknown-netbsd]. It needs NetBSD 10.1 or newer.
 
 2. Extract the archive to a dedicated folder.
 

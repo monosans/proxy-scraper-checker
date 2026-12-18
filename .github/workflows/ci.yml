@@ -97,8 +97,8 @@ jobs:
           - target: arm-linux-androideabi
             runner: ubuntu-26.04
             builder: ndk
-          # cargo-portable links no libgcc, whose __sync_* helpers the
-          # instrumented build needs on Armv6.
+          # cargo-portable links no libgcc, whose __sync_* helpers aws-lc and
+          # the instrumented build need on Armv6 without hardware floating point.
           - target: arm-unknown-linux-gnueabi
             runner: ubuntu-26.04
             builder: zigbuild
@@ -113,7 +113,7 @@ jobs:
             pgo-platform: linux/arm/v7
           - target: arm-unknown-linux-musleabi
             runner: ubuntu-26.04
-            builder: portable
+            builder: zigbuild
           - target: arm-unknown-linux-musleabihf
             runner: ubuntu-26.04
             builder: portable
@@ -231,11 +231,11 @@ jobs:
             glibc: "2.17"
             docker: "s390x"
             # Under QEMU the instrumented build exits without writing a profile.
-          # cargo-portable has no SPARC, and zig cc crashes compiling aws-lc for
-          # it with optimizations on.
+          # cargo-portable has no SPARC.
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: cross
+            builder: zigbuild
+            glibc: "2.23"
           - target: sparcv9-sun-solaris
             runner: ubuntu-26.04
             builder: cross

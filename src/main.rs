@@ -39,11 +39,14 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // auto-allocator replaces the system allocator where that measurably lowers
-// peak RSS or CPU time without a large cost in the other. On glibc and x86_64
-// Windows the system allocator had the lowest peak RSS, also against jemalloc
-// and mimalloc tuned for memory, and they saved at most 5% CPU while scrape
-// got 9-20% slower. FreeBSD and NetBSD ship jemalloc as their libc allocator
-// already, and Android ships Scudo (jemalloc on low-memory devices).
+// peak RSS or CPU time without a large cost in the other, each allocator built
+// with its own PGO profile. On glibc the system allocator had the lowest peak
+// RSS: jemalloc returning freed pages at once took 2-15% more for at most 6%
+// less CPU (and 10% more on scrape on aarch64), mimalloc without transparent
+// huge pages 19-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-12%
+// more for 0-7% less CPU, within the runners' noise. FreeBSD and NetBSD ship
+// jemalloc as their libc allocator already, and Android ships Scudo (jemalloc
+// on low-memory devices).
 
 // macOS: 12-58% lower peak RSS than libmalloc, and the override also takes over
 // malloc for the C dependencies (aws-lc).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Allocator benchmark, Linux/macOS/Alpine. Builds one binary, runs it
+# Allocator benchmark, Linux and macOS. Builds one binary, runs it
 # WARMUPS+REPS times against a frozen local corpus, and appends one TSV row per
 # measured repetition to bench-results.tsv.
 #
@@ -67,9 +67,8 @@ build_args+=(--release --locked)
 [ -n "$features" ] && build_args+=(--features "$features")
 [ -n "$BENCH_TARGET" ] && build_args+=(--target "$BENCH_TARGET")
 
-# The Alpine wrapper redirects CARGO_TARGET_DIR so the container's root-owned
-# artifacts stay out of the runner's ./target.
-exe="${CARGO_TARGET_DIR:-target}/${BENCH_TARGET:+${BENCH_TARGET}/}release/proxy-scraper-checker"
+# The output directory leaves out a glibc suffix.
+exe="${CARGO_TARGET_DIR:-target}/${BENCH_TARGET:+${BENCH_TARGET%%.*}/}release/proxy-scraper-checker"
 
 # Built like the releases, with profile-guided optimization: an instrumented
 # build of the same features runs the training workloads first. The allocator
@@ -103,7 +102,7 @@ case "$uname_s" in
     page_kb="$(( $(getconf PAGE_SIZE) / 1024 ))"
     thp="$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' \
              /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true)"
-    if [ -f /etc/alpine-release ]; then libc=musl; else libc=glibc; fi
+    case "$BENCH_TARGET" in *-musl*) libc=musl ;; *) libc=glibc ;; esac
     pf_kind=linux_getrusage
     peak_extra_kind=none
     ;;

@@ -85,6 +85,10 @@ jobs:
           version: ${{ env.CARGO_PORTABLE_VERSION }}
           clang: "false"
       - if: ${{ matrix.cell.wrapper == 'xenial' }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - if: ${{ matrix.cell.wrapper == 'xenial' }}
         shell: bash
         run: bash .github/scripts/allocator_bench_xenial.sh
       - if: ${{ matrix.cell.wrapper == 'portable' }}

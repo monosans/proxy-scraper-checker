@@ -1,0 +1,49 @@
+#:schema ../config-schema.json
+
+# PGO training, a whole run on loopback.
+#
+# The proxy list comes over HTTPS from bench/live_server.py, which also runs
+# every listed proxy and the check site. Most proxies are dead or broken, and
+# the working ones go all the way: tunnel, verified TLS handshake, exit IP.
+# The settings are config.toml's, except that the GeoIP databases stay off and
+# the timeouts are long enough for QEMU, so every working proxy passes.
+
+debug = false
+
+[output]
+path = "./out"
+sort_by_speed = true
+
+[output.txt]
+enabled = true
+
+[output.json]
+enabled = true
+include_asn = false
+include_geolocation = false
+
+[checking]
+check_url = "https://127.0.0.1:18444/"
+max_concurrent_checks = 512
+timeout = 120.0
+connect_timeout = 60.0
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36"
+
+[scraping]
+max_proxies_per_source = 100000
+timeout = 120.0
+connect_timeout = 60.0
+proxy = ""
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36"
+
+[scraping.http]
+enabled = true
+urls = ["https://127.0.0.1:18444/proxies.txt"]
+
+[scraping.socks4]
+enabled = true
+urls = []
+
+[scraping.socks5]
+enabled = true
+urls = []

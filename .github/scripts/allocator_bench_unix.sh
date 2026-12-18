@@ -11,7 +11,7 @@
 #                      between-job noise for that allocator. The suffix is
 #                      recorded but never reaches the feature list.
 #   TOKIO_MULTI_THREAD true | false
-#   WORKLOADS          space-separated subset of "check scrape tls"
+#   WORKLOADS          space-separated subset of "check scrape tls live"
 #   ALLOC_ENVS         ';'-separated run-time tuning variants, each
 #                      "name:VAR=VAL[ VAR=VAL...]" or just "default"
 #   PLATFORM_LABEL     matrix label, recorded verbatim
@@ -67,16 +67,29 @@ build_args=("$BENCH_CARGO" --release --locked)
 [ -n "$features" ] && build_args+=(--features "$features")
 [ -n "$BENCH_TARGET" ] && build_args+=(--target "$BENCH_TARGET")
 
-if [ "$BENCH_PHASE" != "run" ]; then
-  echo "::group::cargo ${build_args[*]}"
-  cargo "${build_args[@]}"
-  echo "::endgroup::"
-fi
-
 # The Alpine wrapper redirects CARGO_TARGET_DIR so the container's root-owned
 # artifacts stay out of the runner's ./target. cargo-zigbuild leaves the glibc
 # suffix out of the directory name.
 exe="${CARGO_TARGET_DIR:-target}/${BENCH_TARGET:+${BENCH_TARGET%%.*}/}release/proxy-scraper-checker"
+
+# Built like the releases, with profile-guided optimization: an instrumented
+# build of the same features runs the training workloads first. The allocator
+# changes how much of the time the program's own code takes, so a comparison
+# without the optimization would weigh it wrongly.
+if [ "$BENCH_PHASE" != "run" ]; then
+  profiles="${PWD}/bench-pgo"
+  rm -rf "$profiles"
+  echo "::group::instrumented cargo ${build_args[*]}"
+  RUSTFLAGS=-Cprofile-generate cargo "${build_args[@]}"
+  echo "::endgroup::"
+  echo "::group::PGO training"
+  LLVM_PROFILE_FILE="${profiles}/%p-%m.profraw" bash .github/scripts/pgo_train.sh "$exe"
+  bash .github/scripts/pgo_merge.sh "${profiles}/merged.profdata" "$profiles"/*.profraw
+  echo "::endgroup::"
+  echo "::group::cargo ${build_args[*]}"
+  RUSTFLAGS="-Cprofile-use=${profiles}/merged.profdata" cargo "${build_args[@]}"
+  echo "::endgroup::"
+fi
 [ "$BENCH_PHASE" = "build" ] && exit 0
 
 # --- platform probes -------------------------------------------------------
@@ -157,7 +170,7 @@ tls_server_stop() {
     tls_pid=""
   fi
 }
-trap tls_server_stop EXIT INT TERM
+trap 'tls_server_stop; live_server_stop' EXIT INT TERM
 
 # Returns non-zero to SKIP the tls workload rather than fail the job: a missing
 # python3 or openssl on one platform must not throw away that job's check and
@@ -213,6 +226,56 @@ tls_server_start() {
   return 1
 }
 
+# --- live workload support -------------------------------------------------
+# bench/live_server.py on the port of check_url in bench/config.live.toml: the
+# proxy list, working, broken and dead proxies, and the site the working ones
+# reach over verified TLS. All 300 working proxies pass in every run, so a rep
+# that writes fewer measured something else.
+LIVE_PORT=18444
+LIVE_WORKING=300
+live_pid=""
+
+live_server_stop() {
+  if [ -n "$live_pid" ]; then
+    kill "$live_pid" 2>/dev/null || true
+    wait "$live_pid" 2>/dev/null || true
+    live_pid=""
+  fi
+  unset SSL_CERT_FILE
+}
+
+# Like tls_server_start, returns non-zero to skip the workload.
+live_server_start() {
+  live_pid=""
+  if ! bash bench/live_certs.sh bench-live >bench-live-certs.log 2>&1; then
+    echo "::warning::could not set up the live workload's certificates, skipping it"
+    cat bench-live-certs.log >&2
+    return 1
+  fi
+  # Read where the system's store doesn't apply, ignored on macOS.
+  export SSL_CERT_FILE="${PWD}/bench-live/ca.pem"
+  python3 bench/live_server.py --port "$LIVE_PORT" \
+    --cert bench-live/site.pem --key bench-live/site.key \
+    >bench-live-server.log 2>&1 &
+  live_pid=$!
+  i=0
+  while [ "$i" -lt 150 ]; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$LIVE_PORT") 2>/dev/null; then
+      exec 3<&- 3>&-
+      return 0
+    fi
+    if ! kill -0 "$live_pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  echo "::warning::live server never became ready, skipping the live workload"
+  cat bench-live-server.log >&2
+  live_server_stop
+  return 1
+}
+
 cells=""
 total=$(( WARMUPS + REPS ))
 
@@ -222,6 +285,14 @@ export PROXY_SCRAPER_CHECKER_CONFIG="bench/config.${WORKLOAD}.toml"
 # IFS is at its default here, so skipping the whole workload is safe.
 if [ "$WORKLOAD" = "tls" ] && ! tls_server_start; then
   continue
+fi
+if [ "$WORKLOAD" = "live" ] && ! live_server_start; then
+  continue
+fi
+# config.live.toml writes to ./out, like a container does with every config.
+wl_out_dir="$out_dir"
+if [ "$WORKLOAD" = "live" ]; then
+  wl_out_dir=out
 fi
 
 # Repetitions outside, tuning variants inside. Running all six reps of one
@@ -258,7 +329,7 @@ fi
 
   # A run with nothing to write leaves the previous output in place, so clear
   # it, or proxies_out would count the files of an earlier workload.
-  rm -rf "$out_dir/proxies" "$out_dir/proxies.json" "$out_dir/proxies_pretty.json"
+  rm -rf "$wl_out_dir/proxies" "$wl_out_dir/proxies.json" "$wl_out_dir/proxies_pretty.json"
 
   set +e
   # ALLOC_ENV is deliberately word-split: it carries zero or more VAR=VAL pairs.
@@ -326,8 +397,9 @@ fi
     's/.*Started checking \([0-9][0-9,]*\) proxies.*/\1/p' "$log" |
     head -n 1 | tr -d ,)"
   proxies_checked="${proxies_checked:-0}"
-  if [ -f "$out_dir/proxies/all.txt" ]; then
-    proxies_out="$(wc -l < "$out_dir/proxies/all.txt" | tr -d ' ')"
+  if [ -f "$wl_out_dir/proxies/all.txt" ]; then
+    # The last line has no newline, which wc -l would leave out.
+    proxies_out="$(grep -c "" "$wl_out_dir/proxies/all.txt")"
   else
     proxies_out=0
   fi
@@ -375,6 +447,11 @@ fi
     tail -n 40 "$log" "$timing" >&2
     exit 1
   fi
+  if [ "$WORKLOAD" = "live" ] && [ "$proxies_out" -ne "$LIVE_WORKING" ]; then
+    echo "rep $i found $proxies_out working proxies, not $LIVE_WORKING" >&2
+    tail -n 40 "$log" "$timing" bench-live-server.log >&2
+    exit 1
+  fi
 
   if [ "$i" -le "$WARMUPS" ]; then
     continue
@@ -413,6 +490,9 @@ if [ "$WORKLOAD" = "tls" ]; then
     echo "tls workload: $handshakes handshakes (expected ~$expected)"
   fi
   tls_server_stop
+fi
+if [ "$WORKLOAD" = "live" ]; then
+  live_server_stop
 fi
 done
 

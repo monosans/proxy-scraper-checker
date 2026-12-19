@@ -75,6 +75,11 @@
       "minimumReleaseAge": null
     },
     {
+      "description": "cargo-portable ships fixes faster than a cooldown would let the release builds take them",
+      "matchPackageNames": ["messense/cargo-portable"],
+      "minimumReleaseAge": null
+    },
+    {
       "description": "A new Chrome merges itself. The version API gives no release dates, so a cooldown would hold it back forever",
       "matchPackageNames": ["chrome"],
       "automerge": true,

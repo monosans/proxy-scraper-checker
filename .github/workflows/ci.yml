@@ -243,25 +243,31 @@ jobs:
           - target: x86_64-linux-android
             runner: ubuntu-26.04
             builder: ndk
+          # cargo-portable's build --audit panics on illumos and Solaris: its
+          # check() has no arm for them, though the ELF audit supports them.
           - target: x86_64-pc-solaris
             runner: ubuntu-26.04
             builder: portable
+            no-audit: true
           - target: x86_64-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
           - target: x86_64-unknown-illumos
             runner: ubuntu-26.04
             builder: portable
+            no-audit: true
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
             glibc: "2.17"
             docker: "amd64"
             pgo: true
-          - target: x86_64-unknown-linux-gnux32
-            runner: ubuntu-26.04
-            builder: portable
-            glibc: "2.27"
+          # aws-lc doesn't compile for x32: its AVX-512 RSA code takes 64-bit
+          # words, and BN_ULONG is 32-bit there.
+          # - target: x86_64-unknown-linux-gnux32
+          #   runner: ubuntu-26.04
+          #   builder: portable
+          #   glibc: "2.27"
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: portable
@@ -379,7 +385,9 @@ jobs:
       # Solaris link against the illumos sysroot of Rust's own builds, which
       # Solaris 11.4 runs.
       - if: ${{ matrix.builder == 'portable' }}
-        run: cargo +beta portable build --audit --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
+        env:
+          AUDIT: ${{ !matrix.no-audit && '--audit' || '' }}
+        run: cargo +beta portable build ${AUDIT} --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
       - if: ${{ matrix.builder == 'cargo' || matrix.builder == 'ndk' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash

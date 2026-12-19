@@ -82,6 +82,8 @@ jobs:
           - target: aarch64-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-freebsd: aarch64
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
@@ -291,6 +293,8 @@ jobs:
           - target: x86_64-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-freebsd: x86_64
           - target: x86_64-unknown-illumos
             runner: ubuntu-26.04
             builder: portable
@@ -367,7 +371,7 @@ jobs:
       # need a glibc of their architecture: in a container that can write only
       # the output and the profiles, not the sources of the final build, or
       # from Ubuntu's cross packages, where QEMU_LD_PREFIX points QEMU.
-      - if: ${{ matrix.pgo && !matrix.pgo-android-api }}
+      - if: ${{ matrix.pgo && !matrix.pgo-android-api && !matrix.pgo-freebsd }}
         shell: bash
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
@@ -414,6 +418,27 @@ jobs:
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
           disable-animations: true
           script: adb root && adb wait-for-device && .github/scripts/pgo_train.sh "target/${RUST_TARGET}/release/${EXECUTABLE}" .github/scripts/adb_run.sh
+      # The FreeBSD builds train in a FreeBSD VM, which gets a copy of the
+      # working directory and sends it back with the profiles. target/ waits
+      # outside it, so only the instrumented binary goes along.
+      - if: ${{ matrix.pgo-freebsd }}
+        run: |
+          cp "target/${RUST_TARGET}/release/${EXECUTABLE}" pgo-exe
+          mv target "${RUNNER_TEMP}/target"
+      - if: ${{ matrix.pgo-freebsd }}
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+        with:
+          release: "14.4"
+          arch: ${{ matrix.pgo-freebsd }}
+          envs: LLVM_PROFILE_FILE
+          prepare: pkg install -y bash python3
+          run: bash .github/scripts/pgo_train.sh ./pgo-exe
+      - if: ${{ matrix.pgo-freebsd }}
+        run: |
+          rm pgo-exe
+          mv "${RUNNER_TEMP}/target" target
       - if: ${{ matrix.pgo }}
         shell: bash
         env:

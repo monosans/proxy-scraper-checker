@@ -33,11 +33,7 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.7.3
-      # renovate: datasource=pypi depName=cargo-zigbuild
-      CARGO_ZIGBUILD_VERSION: 0.25.0
-      # renovate: datasource=pypi depName=ziglang
-      ZIG_VERSION: 0.17.1
+      CARGO_PORTABLE_VERSION: 0.8.0
       RUST_TARGET: ${{ matrix.target }}
       GLIBC_SUFFIX: ${{ matrix.glibc && format('.{0}', matrix.glibc) || '' }}
       EXECUTABLE: ${{ matrix.executable || 'proxy-scraper-checker' }}
@@ -45,8 +41,6 @@ jobs:
     # - cargo: the platform's own, on a runner of that platform.
     # - portable: cargo-portable, which compiles C with a Clang built on the
     #   LLVM of the rustc in use and links with rustc's own rust-lld.
-    # - zigbuild: cargo-zigbuild, where cargo-portable fails, as commented in
-    #   the matrix.
     # - ndk: the newest Android NDK on the runner, which cargo-portable can't
     #   link executables with.
     # - cross: Docker images with GCC, for the targets that have nothing newer.
@@ -97,11 +91,9 @@ jobs:
           - target: arm-linux-androideabi
             runner: ubuntu-26.04
             builder: ndk
-          # cargo-portable links no libgcc, whose __sync_* helpers aws-lc and
-          # the instrumented build need on Armv6 without hardware floating point.
           - target: arm-unknown-linux-gnueabi
             runner: ubuntu-26.04
-            builder: zigbuild
+            builder: portable
             glibc: "2.17"
             pgo: true
             pgo-platform: linux/arm/v5
@@ -113,7 +105,7 @@ jobs:
             pgo-platform: linux/arm/v7
           - target: arm-unknown-linux-musleabi
             runner: ubuntu-26.04
-            builder: zigbuild
+            builder: portable
           - target: arm-unknown-linux-musleabihf
             runner: ubuntu-26.04
             builder: portable
@@ -179,11 +171,12 @@ jobs:
             rustflags: -Ctarget-feature=+crt-static
             pgo: true
             pgo-platform: linux/loong64
-          # Neither cargo-portable nor zig ships a glibc for 32-bit and
-          # big-endian 64-bit PowerPC.
           - target: powerpc-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
+            glibc: "2.17"
+          # Rust uses ELFv1 on big-endian 64-bit PowerPC glibc, which rust-lld
+          # can't link, so cargo-portable doesn't support it.
           - target: powerpc64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: cross
@@ -230,9 +223,10 @@ jobs:
             builder: portable
             glibc: "2.17"
             docker: "s390x"
-            # Under QEMU the instrumented build exits without writing a profile.
-          # cargo-portable has no SPARC, and zig cc crashes compiling aws-lc for
-          # it with optimizations on.
+            # No PGO: rustup's s390x profiler runtime registers its constructor
+            # in .ctors, which rust-lld doesn't run, so the instrumented build
+            # writes no profile: https://github.com/messense/cargo-portable/pull/59
+          # cargo-portable doesn't support SPARC.
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: cross
@@ -242,35 +236,32 @@ jobs:
           - target: thumbv7neon-linux-androideabi
             runner: ubuntu-26.04
             builder: ndk
-          # cargo-portable's startup code uses r7, the Thumb frame pointer.
           - target: thumbv7neon-unknown-linux-gnueabihf
             runner: ubuntu-26.04
-            builder: zigbuild
+            builder: portable
             glibc: "2.23"
           - target: x86_64-linux-android
             runner: ubuntu-26.04
             builder: ndk
           - target: x86_64-pc-solaris
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
           - target: x86_64-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
           - target: x86_64-unknown-illumos
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
             glibc: "2.17"
             docker: "amd64"
             pgo: true
-          # cargo-portable 0.7 has no x32 glibc, and aws-lc doesn't build for
-          # x32 with zig.
-          # - target: x86_64-unknown-linux-gnux32
-          #   runner: ubuntu-26.04
-          #   builder: portable
-          #   glibc: "2.27"
+          - target: x86_64-unknown-linux-gnux32
+            runner: ubuntu-26.04
+            builder: portable
+            glibc: "2.27"
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: portable
@@ -312,23 +303,6 @@ jobs:
             echo "CC_${target_env}=${bin}/${clang_target}${api}-clang"
             echo "AR_${target_env}=${bin}/llvm-ar"
           } >> "${GITHUB_ENV}"
-      - if: ${{ matrix.builder == 'zigbuild' }}
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-      # zig comes from its official PyPI package. cargo-zigbuild runs it as
-      # `python -m ziglang` with the Python of its own tool environment.
-      - if: ${{ matrix.builder == 'zigbuild' }}
-        run: |
-          uv tool install --exclude-newer '3 days' --exclude-newer-package cargo-zigbuild=false "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" --with "ziglang==${ZIG_VERSION}"
-          echo "CARGO_ZIGBUILD_PYTHON_PATH=$(uv tool dir)/cargo-zigbuild/bin/python" >> "${GITHUB_ENV}"
-      # The instrumented build needs rustc's bare `-u __llvm_profile_runtime`
-      # turned into a linker flag zig accepts. rust-cross/cargo-zigbuild#532 does
-      # that, and no release has it yet.
-      - if: ${{ matrix.pgo && matrix.builder == 'zigbuild' }}
-        run: |
-          CARGO_BUILD_WARNINGS=allow cargo +beta install --git https://github.com/rust-cross/cargo-zigbuild --rev af4d5028340396cdc7871fb8c3c1670dd13d55af --locked --root "${RUNNER_TEMP}/zb" cargo-zigbuild
-          echo "${RUNNER_TEMP}/zb/bin" >> "${GITHUB_PATH}"
       - if: ${{ matrix.rustflags }}
         shell: bash
         env:
@@ -345,10 +319,6 @@ jobs:
           cargo +beta portable build --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
         env:
           RUSTFLAGS: -Cprofile-generate ${{ matrix.rustflags }}
-      - if: ${{ matrix.pgo && matrix.builder == 'zigbuild' }}
-        run: cargo +beta zigbuild --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
-        env:
-          RUSTFLAGS: -Cprofile-generate
       - if: ${{ matrix.pgo && matrix.builder == 'cargo' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash
@@ -402,14 +372,14 @@ jobs:
           fi
       # The .<version> suffix links the gnu targets against the oldest glibc
       # Rust supports on the target, so the binaries also start on old
-      # distributions, and --audit fails the build if one needs a newer glibc
-      # (it audits only glibc).
+      # distributions. --audit fails the build if a binary needs a newer glibc
+      # or doesn't match the architecture and loader of its target.
       # FreeBSD and NetBSD get the oldest release cargo-portable supports: 14,
-      # the oldest FreeBSD still maintained, and NetBSD 10.1.
+      # the oldest FreeBSD still maintained, and NetBSD 10.1. illumos and
+      # Solaris link against the illumos sysroot of Rust's own builds, which
+      # Solaris 11.4 runs.
       - if: ${{ matrix.builder == 'portable' }}
-        run: cargo +beta portable build ${GLIBC_SUFFIX:+--audit} --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
-      - if: ${{ matrix.builder == 'zigbuild' }}
-        run: cargo +beta zigbuild --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
+        run: cargo +beta portable build --audit --features tui --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked
       - if: ${{ matrix.builder == 'cargo' || matrix.builder == 'ndk' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash
@@ -433,7 +403,7 @@ jobs:
       # The Docker image logs to stdout and has no TUI, so it gets a build
       # without one, with the same profile.
       - if: ${{ matrix.docker }}
-        run: cargo +beta portable build ${GLIBC_SUFFIX:+--audit} --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked --target-dir target/docker
+        run: cargo +beta portable build --audit --release --target "${RUST_TARGET}${GLIBC_SUFFIX}" --locked --target-dir target/docker
       - if: ${{ matrix.docker }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

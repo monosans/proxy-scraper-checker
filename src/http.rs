@@ -54,9 +54,7 @@ pub async fn build_rustls_config(profile: TlsProfile) -> crate::Result<rustls::C
     .await??;
 
     #[cfg(target_os = "android")]
-    let builder = builder.with_root_certificates(rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    });
+    let builder = builder.with_root_certificates(android_root_store()?);
 
     let mut config = builder.with_no_client_auth();
 
@@ -71,6 +69,25 @@ pub async fn build_rustls_config(profile: TlsProfile) -> crate::Result<rustls::C
     }
 
     Ok(config)
+}
+
+/// The roots from the PEM file that `SSL_CERT_FILE` names, as other Unix
+/// builds read them through rustls-native-certs, or else the bundled Mozilla
+/// roots, which old Android releases lack in their own store.
+#[cfg(target_os = "android")]
+fn android_root_store() -> crate::Result<rustls::RootCertStore> {
+    use color_eyre::eyre::WrapErr as _;
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+
+    let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) else {
+        return Ok(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() });
+    };
+    let certs = CertificateDer::pem_file_iter(&path)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .wrap_err_with(move || format!("failed to read SSL_CERT_FILE {}", path.display()))?;
+    let mut store = rustls::RootCertStore::empty();
+    store.add_parsable_certificates(certs);
+    Ok(store)
 }
 
 pub struct RetryMiddleware;

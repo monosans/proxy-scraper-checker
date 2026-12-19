@@ -1,10 +1,23 @@
-# Baked into jemalloc on macOS, the only place auto-allocator uses it. One arena
-# instead of four per CPU, and no page-sized random offset on large allocations:
-# 1.5-11% lower peak RSS in allocator-bench, with no measurable time cost.
-# tikv-jemalloc-sys reads the target-prefixed name, so other targets never see it.
+# Baked into jemalloc when it's built. tikv-jemalloc-sys reads the
+# target-prefixed names, so other targets never see them.
+#
+# dirty_decay_ms:0 hands freed pages back to the kernel at once instead of
+# after 10 s: about 24% lower peak RSS on scrape and 1-5% on the other
+# workloads. It costs 1-3% CPU on musl and nothing measurable on arm64 macOS,
+# but 8-14% on scrape and tls on x86_64 macOS, which keeps the default.
 [env]
-AARCH64_APPLE_DARWIN_JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:1,cache_oblivious:false"
+# macOS: one arena instead of four per CPU, and no page-sized random offset on
+# large allocations: 1.5-11% lower peak RSS in allocator-bench, with no
+# measurable time cost.
+AARCH64_APPLE_DARWIN_JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:1,cache_oblivious:false,dirty_decay_ms:0"
+# jemalloc fixes the page size when it's built and aborts on a kernel with
+# bigger pages. aarch64 Linux kernels use 4, 16 or 64 KiB pages; jemalloc's own
+# default there is 64 KiB too, this keeps it from depending on that.
+AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"
+# On musl narenas:1 and cache_oblivious:false made no measurable difference.
+AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:0"
 X86_64_APPLE_DARWIN_JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:1,cache_oblivious:false"
+X86_64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:0"
 
 # Skip crate versions published less than 3 days ago, like the uv and npm cooldowns.
 [registry]

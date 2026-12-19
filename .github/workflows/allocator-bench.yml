@@ -40,7 +40,7 @@ jobs:
     # jemalloc's manual warns that enabling background_thread through the conf
     # string can deadlock during initialization, and the `bg` cells are new.
     # With concurrency.cancel-in-progress false, one hung cell would hold the
-    # next dispatch for the 6-hour default. 180 sits above a cold Alpine or
+    # next dispatch for the 6-hour default. 180 sits above a cold
     # Windows-arm fat-LTO build, so it cannot fire on a healthy cell.
     timeout-minutes: 180
     strategy:
@@ -56,21 +56,17 @@ jobs:
       REPS: ${{ inputs.reps }}
       WARMUPS: ${{ inputs.warmups }}
       RUN_ID: ${{ github.run_id }}
-      # renovate: datasource=pypi depName=cargo-zigbuild
-      CARGO_ZIGBUILD_VERSION: 0.25.0
-      # renovate: datasource=pypi depName=ziglang
-      ZIG_VERSION: 0.17.1
+      # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
+      CARGO_PORTABLE_VERSION: 0.8.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       # The scripts call plain cargo, so beta becomes the default toolchain.
-      - if: ${{ matrix.cell.wrapper != 'alpine' }}
-        run: |
+      - run: |
           rustup toolchain install beta --profile minimal --component llvm-tools --no-self-update
           rustup default beta
-      - if: ${{ matrix.cell.wrapper != 'alpine' }}
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # One cache per runner instead of per cell: the cells differ only in
           # allocator features, so they share almost every dependency, and ~50
@@ -82,30 +78,26 @@ jobs:
       - if: ${{ matrix.cell.wrapper == 'native' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./.github/scripts/allocator_bench_windows.ps1
-      # The same cargo-zigbuild and zig as the release builds in ci.yml.
+      # The same cargo-portable as the release builds in ci.yml.
+      - if: ${{ matrix.cell.wrapper == 'portable' || matrix.cell.wrapper == 'xenial' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/install_cargo_portable.sh
       - if: ${{ matrix.cell.wrapper == 'xenial' }}
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - if: ${{ matrix.cell.wrapper == 'xenial' }}
-        run: |
-          uv tool install --exclude-newer '3 days' "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" --with "ziglang==${ZIG_VERSION}"
-          echo "CARGO_ZIGBUILD_PYTHON_PATH=$(uv tool dir)/cargo-zigbuild/bin/python" >> "${GITHUB_ENV}"
-      # The instrumented build needs rustc's bare `-u __llvm_profile_runtime`
-      # turned into a linker flag zig accepts, which only cargo-zigbuild with
-      # rust-cross/cargo-zigbuild#532 does.
-      - if: ${{ matrix.cell.wrapper == 'xenial' }}
-        run: |
-          CARGO_BUILD_WARNINGS=allow cargo +beta install --git https://github.com/monosans/cargo-zigbuild --rev 3c90f88a062c0065ad4e9aabf14757697972ac70 --locked --root "${RUNNER_TEMP}/zb" cargo-zigbuild
-          echo "${RUNNER_TEMP}/zb/bin" >> "${GITHUB_PATH}"
-      - if: ${{ matrix.cell.wrapper == 'xenial' }}
         shell: bash
         run: bash .github/scripts/allocator_bench_xenial.sh
-      - if: ${{ matrix.cell.wrapper == 'alpine' }}
+      - if: ${{ matrix.cell.wrapper == 'portable' }}
         shell: bash
         env:
-          RUST_IMAGE: rust:alpine
-        run: bash .github/scripts/allocator_bench_alpine.sh
+          BENCH_CARGO: portable build
+          BENCH_TARGET: ${{ matrix.cell.target }}
+        run: |
+          rustup target add "${BENCH_TARGET%%.*}"
+          bash .github/scripts/allocator_bench_unix.sh
       - if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

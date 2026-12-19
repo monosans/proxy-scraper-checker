@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Allocator benchmark, Linux/macOS/Alpine. Builds one binary, runs it
+# Allocator benchmark, Linux and macOS. Builds one binary, runs it
 # WARMUPS+REPS times against a frozen local corpus, and appends one TSV row per
 # measured repetition to bench-results.tsv.
 #
@@ -20,10 +20,9 @@
 #   WARMUPS            discarded leading repetitions (default 1)
 #   BENCH_PHASE        all (default) | build | run, so a wrapper can build on
 #                      the runner and measure somewhere else
-#   BENCH_CARGO        cargo subcommand that builds (default "build"; the xenial
-#                      wrapper uses "zigbuild")
-#   BENCH_TARGET       --target to build for, glibc suffix included (default:
-#                      the host)
+#   BENCH_CARGO        cargo subcommand that builds, split on spaces (default
+#                      "build"; the xenial wrapper uses "portable build")
+#   BENCH_TARGET       --target to build for (default: the host)
 #   BENCH_TOOLCHAIN    rustc version to record when rustc is not on PATH
 #
 # Workloads and tuning variants are loops inside the job, not matrix axes:
@@ -62,32 +61,40 @@ if [ "$TOKIO_MULTI_THREAD" = "true" ]; then
   features="${features:+$features,}tokio-multi-thread"
 fi
 
-build_args=("$BENCH_CARGO" --release --locked)
+read -ra build_args <<< "$BENCH_CARGO"
+build_args+=(--release --locked)
 [ -n "$no_default" ] && build_args+=("$no_default")
 [ -n "$features" ] && build_args+=(--features "$features")
 [ -n "$BENCH_TARGET" ] && build_args+=(--target "$BENCH_TARGET")
 
-# The Alpine wrapper redirects CARGO_TARGET_DIR so the container's root-owned
-# artifacts stay out of the runner's ./target. cargo-zigbuild leaves the glibc
-# suffix out of the directory name.
+# The output directory leaves out a glibc suffix.
 exe="${CARGO_TARGET_DIR:-target}/${BENCH_TARGET:+${BENCH_TARGET%%.*}/}release/proxy-scraper-checker"
 
 # Built like the releases, with profile-guided optimization: an instrumented
 # build of the same features runs the training workloads first. The allocator
 # changes how much of the time the program's own code takes, so a comparison
-# without the optimization would weigh it wrongly.
+# without the optimization would weigh it wrongly. cargo-portable's Clang
+# reads the same profiles, so there the C code, the allocators included, gets
+# them too, as in the releases.
 if [ "$BENCH_PHASE" != "run" ]; then
   profiles="${PWD}/bench-pgo"
   rm -rf "$profiles"
+  cflags_var=""
+  if [[ "$BENCH_CARGO" == "portable build" ]]; then
+    cflags_var="CFLAGS_${BENCH_TARGET%%.*}"
+    cflags_var="${cflags_var//-/_}"
+  fi
   echo "::group::instrumented cargo ${build_args[*]}"
-  RUSTFLAGS=-Cprofile-generate cargo "${build_args[@]}"
+  env ${cflags_var:+"${cflags_var}=-fprofile-generate"} \
+    RUSTFLAGS=-Cprofile-generate cargo "${build_args[@]}"
   echo "::endgroup::"
   echo "::group::PGO training"
   LLVM_PROFILE_FILE="${profiles}/%p-%m.profraw" bash .github/scripts/pgo_train.sh "$exe"
   bash .github/scripts/pgo_merge.sh "${profiles}/merged.profdata" "$profiles"/*.profraw
   echo "::endgroup::"
   echo "::group::cargo ${build_args[*]}"
-  RUSTFLAGS="-Cprofile-use=${profiles}/merged.profdata" cargo "${build_args[@]}"
+  env ${cflags_var:+"${cflags_var}=-fprofile-use=${profiles}/merged.profdata"} \
+    RUSTFLAGS="-Cprofile-use=${profiles}/merged.profdata" cargo "${build_args[@]}"
   echo "::endgroup::"
 fi
 [ "$BENCH_PHASE" = "build" ] && exit 0
@@ -104,7 +111,7 @@ case "$uname_s" in
     page_kb="$(( $(getconf PAGE_SIZE) / 1024 ))"
     thp="$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' \
              /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true)"
-    if [ -f /etc/alpine-release ]; then libc=musl; else libc=glibc; fi
+    case "$BENCH_TARGET" in *-musl*) libc=musl ;; *) libc=glibc ;; esac
     pf_kind=linux_getrusage
     peak_extra_kind=none
     ;;

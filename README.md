@@ -103,9 +103,9 @@ Pre-built archives are produced by CI from the latest commit on `main` and publi
    | 32-bit Intel or AMD                                               | `i686`        | [Download][i686-unknown-linux-gnu] (2.17+)              | [Download][i686-unknown-linux-musl]        |
    | 64-bit RISC-V                                                     | `riscv64`     | [Download][riscv64gc-unknown-linux-gnu] (2.29+)         | [Download][riscv64gc-unknown-linux-musl]   |
    | LoongArch                                                         | `loongarch64` | [Download][loongarch64-unknown-linux-gnu] (2.36+)       | [Download][loongarch64-unknown-linux-musl] |
-   | 64-bit PowerPC, little-endian                                     | `ppc64le`     | [Download][powerpc64le-unknown-linux-gnu] (2.32+)       | [Download][powerpc64le-unknown-linux-musl] |
+   | 64-bit PowerPC, little-endian                                     | `ppc64le`     | [Download][powerpc64le-unknown-linux-gnu] (2.17+)       | [Download][powerpc64le-unknown-linux-musl] |
    | 64-bit PowerPC, big-endian                                        | `ppc64`       | [Download][powerpc64-unknown-linux-gnu] (2.39+)         | [Download][powerpc64-unknown-linux-musl]   |
-   | 32-bit PowerPC                                                    | `ppc`         | [Download][powerpc-unknown-linux-gnu] (2.39+)           | —                                          |
+   | 32-bit PowerPC                                                    | `ppc`         | [Download][powerpc-unknown-linux-gnu] (2.17+)           | —                                          |
    | IBM Z                                                             | `s390x`       | [Download][s390x-unknown-linux-gnu] (2.17+)             | —                                          |
    | 64-bit SPARC                                                      | `sparc64`     | [Download][sparc64-unknown-linux-gnu] (2.39+)           | —                                          |
    | 32-bit ARMv5                                                      | `armv5tel`    | [Download][armv5te-unknown-linux-gnueabi] (2.23+)       | [Download][armv5te-unknown-linux-musleabi] |
@@ -184,7 +184,7 @@ Pre-built archives are produced by CI from the latest commit on `main` and publi
    cd ~/proxy-scraper-checker && ./proxy-scraper-checker
    ```
 
-The script picks the right archive by itself. To fetch one by hand, match the output of `getprop ro.product.cpu.abi`:
+It runs on Android 5.0 and newer. The script picks the right archive by itself. To fetch one by hand, match the output of `getprop ro.product.cpu.abi`:
 
 | `getprop ro.product.cpu.abi` | Download                                                                            |
 | ---------------------------- | ----------------------------------------------------------------------------------- |
@@ -206,7 +206,7 @@ The script picks the right archive by itself. To fetch one by hand, match the ou
 <details>
 <summary>FreeBSD</summary>
 
-1. Run `uname -m` and download the archive from the matching row:
+1. Run `uname -m` and download the archive from the matching row. It needs FreeBSD 14 or newer.
 
    | Processor           | `uname -m` | Download                            |
    | ------------------- | ---------- | ----------------------------------- |
@@ -233,7 +233,7 @@ The script picks the right archive by itself. To fetch one by hand, match the ou
 <details>
 <summary>NetBSD</summary>
 
-1. Download [the 64-bit x86 archive][x86_64-unknown-netbsd]. It needs NetBSD 10 or newer.
+1. Download [the 64-bit x86 archive][x86_64-unknown-netbsd]. It needs NetBSD 10.1 or newer.
 
 2. Extract the archive to a dedicated folder.
 

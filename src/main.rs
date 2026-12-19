@@ -38,15 +38,31 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// auto-allocator replaces the system allocator only where that measurably
-// lowers peak RSS. On glibc, musl and x86_64 Windows the system allocator had
-// the lowest peak RSS, also against jemalloc and mimalloc tuned for memory, and
-// neither saved significant CPU. FreeBSD and NetBSD ship jemalloc as their libc
-// allocator already, and Android ships Scudo (jemalloc on low-memory devices).
+// auto-allocator replaces the system allocator where that measurably lowers
+// peak RSS or CPU time without a large cost in the other, each allocator built
+// with its own PGO profile. On glibc the system allocator had the lowest peak
+// RSS: jemalloc returning freed pages at once took 2-15% more for at most 6%
+// less CPU (and 10% more on scrape on aarch64), mimalloc without transparent
+// huge pages 19-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-12%
+// more for 0-7% less CPU, within the runners' noise. FreeBSD and NetBSD ship
+// jemalloc as their libc allocator already, and Android ships Scudo (jemalloc
+// on low-memory devices).
 
 // macOS: 12-58% lower peak RSS than libmalloc, and the override also takes over
 // malloc for the C dependencies (aws-lc).
-#[cfg(all(feature = "auto-allocator", target_os = "macos"))]
+//
+// musl on x86_64 and aarch64: 8-22% less CPU than mallocng on check, live and
+// tls. Returning freed pages at once (.cargo/config.toml) keeps its peak RSS
+// within 8% of mallocng's, against 40% more on scrape without it. On aarch64
+// it's built for 64 KiB pages, so it runs on 16 and 64 KiB page kernels too.
+// The other musl targets weren't measured and keep mallocng.
+#[cfg(all(
+    feature = "auto-allocator",
+    any(
+        target_os = "macos",
+        all(target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64"))
+    )
+))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator_auto::Jemalloc = tikv_jemallocator_auto::Jemalloc;
 

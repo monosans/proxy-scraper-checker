@@ -73,17 +73,12 @@ where
         .then_with(move || a_proxy.auth.cmp(&b_proxy.auth))
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum HostSortKey {
-    Ipv4([u8; 4]),
-    Name(CompactString),
-}
+/// IPv4 hosts (`Ok`) sort numerically, before hostnames (`Err`).
+type HostSortKey = Result<[u8; 4], CompactString>;
 
 fn natural_sort_key(proxy: &Proxy) -> (ProxyType, HostSortKey, u16, Option<Box<ProxyAuth>>) {
-    let host = proxy.host.parse::<Ipv4Addr>().map_or_else(
-        move |_| HostSortKey::Name(proxy.host.clone()),
-        |ip| HostSortKey::Ipv4(ip.octets()),
-    );
+    let host =
+        proxy.host.parse::<Ipv4Addr>().map(|ip| ip.octets()).map_err(move |_| proxy.host.clone());
     (proxy.protocol, host, proxy.port, proxy.auth.clone())
 }
 

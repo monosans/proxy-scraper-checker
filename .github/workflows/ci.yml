@@ -356,16 +356,13 @@ jobs:
           PGO_PLATFORM: ${{ matrix.pgo-platform }}
           PGO_QEMU: ${{ matrix.pgo-qemu }}
           PGO_QEMU_LIBC: ${{ matrix.pgo-qemu-libc }}
-          # Docker 29.4.2 on the runners blocks socketcall, which 32-bit x86
-          # glibc makes sockets with: https://github.com/moby/moby/issues/52506
-          PGO_SECCOMP: ${{ matrix.pgo-platform == 'linux/386' && 'seccomp=unconfined' || '' }}
           PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         run: |
           exe="target/${RUST_TARGET}/release/${EXECUTABLE}"
           if [[ -n "${PGO_PLATFORM}" && "${RUST_TARGET}" == *-gnu* ]]; then
             mkdir -p out pgo
             .github/scripts/pgo_train.sh "${exe}" docker run --rm --platform "${PGO_PLATFORM}" \
-              ${PGO_SECCOMP:+--security-opt "${PGO_SECCOMP}"} --user "$(id -u):$(id -g)" \
+              --user "$(id -u):$(id -g)" \
               --network host --volume "${PWD}:${PWD}:ro" --volume "${PWD}/out:${PWD}/out" \
               --volume "${PWD}/pgo:${PWD}/pgo" --workdir "${PWD}" \
               --env LLVM_PROFILE_FILE --env PROXY_SCRAPER_CHECKER_CONFIG --env SSL_CERT_FILE \

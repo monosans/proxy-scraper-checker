@@ -1,0 +1,37 @@
+name: probe
+on: push
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { api: 35, arch: x86_64, target: google_apis }
+          - { api: 34, arch: x86_64, target: google_apis }
+          - { api: 33, arch: x86_64, target: google_apis }
+          - { api: 30, arch: x86_64, target: google_apis }
+          - { api: 30, arch: x86, target: google_apis }
+          - { api: 35, arch: x86_64, target: google_apis_playstore }
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          for t in aarch64-linux-android armv7-linux-androideabi arm-linux-androideabi; do
+            curl -fsSL -o b.zip "https://github.com/monosans/proxy-scraper-checker/releases/download/build-4433/proxy-scraper-checker-binary-$t.zip"
+            mkdir -p "bin/$t" && unzip -q -o b.zip -d "bin/$t" && rm b.zip
+          done
+          find bin -type f | xargs file
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.api }}
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+          script: bash .github/probe/probe.sh

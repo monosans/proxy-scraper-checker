@@ -7,7 +7,8 @@
 #   RUNNER is a command that runs EXE on another architecture, such as
 #   `docker run ... image`. It must pass PROXY_SCRAPER_CHECKER_CONFIG,
 #   LLVM_PROFILE_FILE and SSL_CERT_FILE through, mount the working directory
-#   at the same path with out/ writable, and reach the runner's loopback.
+#   at the same path with out/ writable (or bring out/ and the profiles back,
+#   like adb_run.sh), and reach the runner's loopback.
 set -euo pipefail
 # Git Bash on Windows would turn certificate subjects into paths.
 export MSYS2_ARG_CONV_EXCL=/CN=

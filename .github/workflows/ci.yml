@@ -76,6 +76,9 @@ jobs:
             builder: portable
             min: "21"
             no-audit: true
+            pgo: true
+            pgo-android-api: 35
+            pgo-android-arch: x86_64
           - target: aarch64-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
@@ -96,6 +99,9 @@ jobs:
             builder: portable
             min: "21"
             no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           # The loader of ARM glibc before 2.23 misreads binaries linked with
           # `-z now` (glibc bug 14341), so cargo-portable binds them lazily and
           # warns that it overrides the `-z now` of full RELRO. Partial RELRO
@@ -132,6 +138,9 @@ jobs:
             builder: portable
             min: "21"
             no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           - target: armv7-unknown-linux-gnueabi
             runner: ubuntu-26.04
             builder: portable
@@ -162,6 +171,9 @@ jobs:
             builder: portable
             min: "21"
             no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           - target: i686-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
@@ -258,6 +270,9 @@ jobs:
             builder: portable
             min: "21"
             no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           - target: thumbv7neon-unknown-linux-gnueabihf
             runner: ubuntu-26.04
             builder: portable
@@ -267,6 +282,9 @@ jobs:
             builder: portable
             min: "21"
             no-audit: true
+            pgo: true
+            pgo-android-api: 35
+            pgo-android-arch: x86_64
           - target: x86_64-pc-solaris
             runner: ubuntu-26.04
             builder: portable
@@ -349,7 +367,7 @@ jobs:
       # need a glibc of their architecture: in a container that can write only
       # the output and the profiles, not the sources of the final build, or
       # from Ubuntu's cross packages, where QEMU_LD_PREFIX points QEMU.
-      - if: ${{ matrix.pgo }}
+      - if: ${{ matrix.pgo && !matrix.pgo-android-api }}
         shell: bash
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
@@ -376,6 +394,26 @@ jobs:
             fi
             .github/scripts/pgo_train.sh "${exe}" ${PGO_QEMU:+"${PGO_QEMU}"}
           fi
+      - if: ${{ matrix.pgo-android-api }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # The Android builds train in the emulator. Its x86 images run the ARM
+      # builds too: API 35 runs arm64 and API 30 32-bit ARM, through Android's
+      # own translation.
+      - if: ${{ matrix.pgo-android-api }}
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+        with:
+          api-level: ${{ matrix.pgo-android-api }}
+          arch: ${{ matrix.pgo-android-arch }}
+          target: google_apis
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          script: adb root && adb wait-for-device && .github/scripts/pgo_train.sh "target/${RUST_TARGET}/release/${EXECUTABLE}" .github/scripts/adb_run.sh
       - if: ${{ matrix.pgo }}
         shell: bash
         env:

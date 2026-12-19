@@ -303,9 +303,7 @@ jobs:
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash
         env:
-          # Profiles from a build that link.exe linked for ARM64 are malformed:
-          # https://github.com/rust-lang/rust/issues/150123
-          RUSTFLAGS: -Cprofile-generate${{ matrix.target == 'aarch64-pc-windows-msvc' && ' -Clinker=rust-lld' || '' }}
+          RUSTFLAGS: -Cprofile-generate
       - if: ${{ matrix.pgo-platform }}
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
       - if: ${{ matrix.pgo-qemu }}

@@ -480,7 +480,10 @@ jobs:
         with:
           release: "10"
           envs: LLVM_PROFILE_FILE
-          prepare: /usr/sbin/pkg_add bash python313
+          # The image lacks the openssl.cnf that NetBSD installs from its examples.
+          prepare: |
+            [ -f /etc/openssl/openssl.cnf ] || cp /usr/share/examples/openssl/openssl.cnf /etc/openssl/
+            /usr/sbin/pkg_add bash python313
           run: PYTHON=python3.13 bash .github/scripts/pgo_train.sh ./pgo-exe
       # GNU seq is in /usr/gnu/bin on illumos and Solaris.
       - if: ${{ matrix.pgo-vm == 'omnios' }}

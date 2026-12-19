@@ -243,8 +243,8 @@ jobs:
           - target: x86_64-linux-android
             runner: ubuntu-26.04
             builder: ndk
-          # cargo-portable's build --audit panics on illumos and Solaris: its
-          # check() has no arm for them, though the ELF audit supports them.
+          # cargo-portable's build --audit panics on illumos and Solaris
+          # (https://github.com/messense/cargo-portable/pull/64).
           - target: x86_64-pc-solaris
             runner: ubuntu-26.04
             builder: portable

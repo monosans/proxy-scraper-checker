@@ -80,10 +80,9 @@ jobs:
         run: ./.github/scripts/allocator_bench_windows.ps1
       # The same cargo-portable as the release builds in ci.yml.
       - if: ${{ matrix.cell.wrapper == 'portable' || matrix.cell.wrapper == 'xenial' }}
-        uses: messense/setup-cargo-portable@50060d1451cba7ab988ffee5b792d51bda57d1e9 # v1
-        with:
-          version: ${{ env.CARGO_PORTABLE_VERSION }}
-          clang: "false"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/install_cargo_portable.sh
       - if: ${{ matrix.cell.wrapper == 'xenial' }}
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:

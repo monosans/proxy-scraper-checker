@@ -292,13 +292,10 @@ jobs:
           CARGO_BUILD_WARNINGS: allow
       - if: ${{ matrix.builder == 'cross' }}
         run: cross +beta build --features tui --release --target "${RUST_TARGET}" --locked
-      # clang false leaves the compiler to cargo-portable, which then uses the
-      # Clang it bundles instead of the runner's older one.
       - if: ${{ matrix.builder == 'portable' }}
-        uses: messense/setup-cargo-portable@50060d1451cba7ab988ffee5b792d51bda57d1e9 # v1
-        with:
-          version: ${{ env.CARGO_PORTABLE_VERSION }}
-          clang: "false"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/install_cargo_portable.sh
       # Links against API level 21 (Android 5), the oldest Rust supports.
       - if: ${{ matrix.builder == 'ndk' }}
         shell: bash

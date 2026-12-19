@@ -76,11 +76,7 @@
     },
     {
       "description": "cargo-portable and cargo-zigbuild ship fixes faster than a cooldown would let the release builds take them",
-      "matchPackageNames": [
-        "cargo-zigbuild",
-        "messense/cargo-portable",
-        "messense/setup-cargo-portable"
-      ],
+      "matchPackageNames": ["cargo-zigbuild", "messense/cargo-portable"],
       "minimumReleaseAge": null
     },
     {

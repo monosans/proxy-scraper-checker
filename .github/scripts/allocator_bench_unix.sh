@@ -73,19 +73,28 @@ exe="${CARGO_TARGET_DIR:-target}/${BENCH_TARGET:+${BENCH_TARGET%%.*}/}release/pr
 # Built like the releases, with profile-guided optimization: an instrumented
 # build of the same features runs the training workloads first. The allocator
 # changes how much of the time the program's own code takes, so a comparison
-# without the optimization would weigh it wrongly.
+# without the optimization would weigh it wrongly. cargo-portable's Clang
+# reads the same profiles, so there the C code, the allocators included, gets
+# them too, as in the releases.
 if [ "$BENCH_PHASE" != "run" ]; then
   profiles="${PWD}/bench-pgo"
   rm -rf "$profiles"
+  cflags_var=""
+  if [[ "$BENCH_CARGO" == "portable build" ]]; then
+    cflags_var="CFLAGS_${BENCH_TARGET%%.*}"
+    cflags_var="${cflags_var//-/_}"
+  fi
   echo "::group::instrumented cargo ${build_args[*]}"
-  RUSTFLAGS=-Cprofile-generate cargo "${build_args[@]}"
+  env ${cflags_var:+"${cflags_var}=-fprofile-generate"} \
+    RUSTFLAGS=-Cprofile-generate cargo "${build_args[@]}"
   echo "::endgroup::"
   echo "::group::PGO training"
   LLVM_PROFILE_FILE="${profiles}/%p-%m.profraw" bash .github/scripts/pgo_train.sh "$exe"
   bash .github/scripts/pgo_merge.sh "${profiles}/merged.profdata" "$profiles"/*.profraw
   echo "::endgroup::"
   echo "::group::cargo ${build_args[*]}"
-  RUSTFLAGS="-Cprofile-use=${profiles}/merged.profdata" cargo "${build_args[@]}"
+  env ${cflags_var:+"${cflags_var}=-fprofile-use=${profiles}/merged.profdata"} \
+    RUSTFLAGS="-Cprofile-use=${profiles}/merged.profdata" cargo "${build_args[@]}"
   echo "::endgroup::"
 fi
 [ "$BENCH_PHASE" = "build" ] && exit 0

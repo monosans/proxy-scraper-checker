@@ -4,7 +4,8 @@
 # the environment pgo_train.sh passes, and brings back out/ and the profiles.
 #
 # Usage: adb_run.sh EXE
-#   adb must be root, as on the emulator's google_apis images.
+#   The device must let adbd run as root, as the emulator's google_apis
+#   images do.
 set -euo pipefail
 
 exe="$1"
@@ -12,6 +13,18 @@ dev=/data/local/tmp/pgo
 # Host paths in the environment point into the working directory, which the
 # device has at ${dev}.
 on_dev() { echo "${1/#"${PWD}"/"${dev}"}"; }
+
+# adb root restarts adbd, which can drop the connection before adb hears back
+# ("unable to connect for root: closed"), so retry until the shell is root.
+for _ in 1 2 3 4 5; do
+  [[ "$(adb shell id -u)" == 0 ]] && break
+  adb root > /dev/null || sleep 2
+  adb wait-for-device
+done
+if [[ "$(adb shell id -u)" != 0 ]]; then
+  echo "adbd doesn't run as root" >&2
+  exit 1
+fi
 
 # Each run starts from a fresh copy, so nothing of an earlier one is reused or
 # comes back as this run's.

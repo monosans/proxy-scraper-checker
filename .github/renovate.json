@@ -80,12 +80,6 @@
       "minimumReleaseAge": null
     },
     {
-      "description": "CI installs a -monosans.N prerelease from my fork while messense has not released the fixes yet. It is not among messense's releases, which must not roll it back, and strict semver orders it before messense's release of the same version",
-      "matchPackageNames": ["messense/cargo-portable"],
-      "versioning": "semver",
-      "rollbackPrs": false
-    },
-    {
       "description": "A new Chrome merges itself. The version API gives no release dates, so a cooldown would hold it back forever",
       "matchPackageNames": ["chrome"],
       "automerge": true,

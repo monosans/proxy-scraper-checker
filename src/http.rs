@@ -76,7 +76,7 @@ pub async fn build_rustls_config(profile: TlsProfile) -> crate::Result<rustls::C
 /// roots, which old Android releases lack in their own store.
 #[cfg(target_os = "android")]
 fn android_root_store() -> crate::Result<rustls::RootCertStore> {
-    use color_eyre::eyre::WrapErr as _;
+    use color_eyre::eyre::{WrapErr as _, eyre};
     use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
     let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) else {
@@ -84,9 +84,12 @@ fn android_root_store() -> crate::Result<rustls::RootCertStore> {
     };
     let certs = CertificateDer::pem_file_iter(&path)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .wrap_err_with(move || format!("failed to read SSL_CERT_FILE {}", path.display()))?;
+        .wrap_err_with(|| format!("failed to read SSL_CERT_FILE {}", path.display()))?;
     let mut store = rustls::RootCertStore::empty();
-    store.add_parsable_certificates(certs);
+    let (added, _) = store.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(eyre!("SSL_CERT_FILE {} holds no usable certificates", path.display()));
+    }
     Ok(store)
 }
 

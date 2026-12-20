@@ -455,7 +455,7 @@ jobs:
           target: google_apis
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
           disable-animations: true
-          script: adb root && adb wait-for-device && .github/scripts/pgo_train.sh "target/${RUST_TARGET}/release/${EXECUTABLE}" .github/scripts/adb_run.sh
+          script: adb wait-for-device && .github/scripts/pgo_train.sh "target/${RUST_TARGET}/release/${EXECUTABLE}" .github/scripts/adb_run.sh
       # The BSD, illumos and Solaris builds train in a VM of their system, which
       # gets a copy of the working directory and sends it back with the
       # profiles. target/ waits outside it, so only the instrumented binary goes

@@ -234,10 +234,11 @@ jobs:
             pgo: true
             pgo-qemu: qemu-ppc
             pgo-qemu-libc: powerpc
-            # In a PIE, cargo-portable builds its own profile runtime for this
-            # target while linking, and rustc turns its progress line into a
-            # warning, so the instrumented build isn't one:
-            # https://github.com/messense/cargo-portable/pull/73
+            # With fat LTO, the profile counters' GOT entries give the one
+            # object a .got2 of about 110 KiB. LLVM's 32-bit PowerPC PIC code
+            # reaches only 64 KiB of it from r30, and the farther offsets wrap
+            # without an error, so an instrumented PIE crashes in main. The
+            # instrumented build isn't a PIE, so it needs no GOT.
             pgo-rustflags: -Crelocation-model=static
           # Rust uses ELFv1 on big-endian 64-bit PowerPC glibc, which rust-lld
           # can't link, so cargo-portable doesn't support it.

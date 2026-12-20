@@ -24,11 +24,14 @@ if ! adb shell test -d "${dev}/bench"; then
     adb reverse "tcp:${port}" "tcp:${port}" > /dev/null
   done
 fi
-adb push "${exe}" "${dev}/exe" > /dev/null
-# DEBUG: why the ARM builds do not exec on the translating x86 images.
-file "${exe}" >&2 || true
-od -A d -t x1 -N 20 "${exe}" >&2
-adb shell "ls /proc/sys/fs/binfmt_misc/; cat /proc/sys/fs/binfmt_misc/arm64_exe /proc/sys/fs/binfmt_misc/arm_dyn 2>&1; getprop ro.product.cpu.abilist; id" >&2 || true
+# The instrumented builds come out with OSABI GNU in the ELF header, and the
+# x86 images run ARM programs through binfmt_misc entries that match OSABI 0
+# only. Bionic ignores the field, so the copy on the device has it cleared.
+tmp="$(mktemp)"
+cp "${exe}" "${tmp}"
+printf '\0' | dd of="${tmp}" bs=1 seek=7 conv=notrunc status=none
+adb push "${tmp}" "${dev}/exe" > /dev/null
+rm "${tmp}"
 cert="$(on_dev "${SSL_CERT_FILE}")"
 adb shell mkdir -p "${cert%/*}" "$(dirname "$(on_dev "${LLVM_PROFILE_FILE}")")"
 adb push "${SSL_CERT_FILE}" "${cert}" > /dev/null

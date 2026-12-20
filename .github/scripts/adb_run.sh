@@ -29,6 +29,7 @@ fi
 # only. Bionic ignores the field, so the copy on the device has it cleared.
 tmp="$(mktemp)"
 cp "${exe}" "${tmp}"
+chmod 755 "${tmp}"
 printf '\0' | dd of="${tmp}" bs=1 seek=7 conv=notrunc status=none
 adb push "${tmp}" "${dev}/exe" > /dev/null
 rm "${tmp}"

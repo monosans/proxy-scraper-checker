@@ -13,10 +13,11 @@ dev=/data/local/tmp/pgo
 # device has at ${dev}.
 on_dev() { echo "${1/#"${PWD}"/"${dev}"}"; }
 
-if ! adb shell test -d "${dev}/bench"; then
-  adb shell mkdir -p "${dev}"
-  adb push bench "${dev}/" > /dev/null
-fi
+# Each run starts from a fresh copy, so nothing of an earlier one is reused or
+# comes back as this run's.
+adb shell rm -rf "${dev}"
+adb shell mkdir -p "${dev}/profiles"
+adb push bench "${dev}/" > /dev/null
 # The program dials 127.0.0.1, so the device's loopback forwards the ports
 # pgo_train.sh's servers listen on: bench/tls_server.py, the site of
 # bench/live_server.py and its working and broken proxies. The dead ones stay
@@ -35,19 +36,17 @@ printf '\0' | dd of="${tmp}" bs=1 seek=7 conv=notrunc status=none
 adb push "${tmp}" "${dev}/exe" > /dev/null
 rm "${tmp}"
 cert="$(on_dev "${SSL_CERT_FILE}")"
-profiles="$(dirname "${LLVM_PROFILE_FILE}")"
-# Results and profiles of an earlier run must not come back as this run's.
-adb shell rm -rf "${dev}/out" "$(on_dev "${profiles}")"
-adb shell mkdir -p "${cert%/*}" "$(on_dev "${profiles}")"
+adb shell mkdir -p "${cert%/*}"
 adb push "${SSL_CERT_FILE}" "${cert}" > /dev/null
 
 status=0
-adb shell "cd ${dev} && LLVM_PROFILE_FILE='$(on_dev "${LLVM_PROFILE_FILE}")'" \
+adb shell "cd ${dev} && LLVM_PROFILE_FILE='${dev}/profiles/${LLVM_PROFILE_FILE##*/}'" \
   "PROXY_SCRAPER_CHECKER_CONFIG='${PROXY_SCRAPER_CHECKER_CONFIG}'" \
   "SSL_CERT_FILE='${cert}' ./exe" || status=$?
 
+profiles="$(dirname "${LLVM_PROFILE_FILE}")"
 mkdir -p "${profiles}"
-adb pull "$(on_dev "${profiles}")/." "${profiles}" > /dev/null
+adb pull "${dev}/profiles/." "${profiles}" > /dev/null
 if adb shell test -d "${dev}/out"; then
   mkdir -p out
   adb pull "${dev}/out/." out > /dev/null

@@ -234,9 +234,10 @@ jobs:
             pgo: true
             pgo-qemu: qemu-ppc
             pgo-qemu-libc: powerpc
-            # rustup's profile runtime for this target crashes in a PIE that
-            # rust-lld links, so the instrumented build isn't one:
-            # https://github.com/messense/cargo-portable/issues/71
+            # In a PIE, cargo-portable builds its own profile runtime for this
+            # target while linking, and rustc turns its progress line into a
+            # warning, so the instrumented build isn't one:
+            # https://github.com/messense/cargo-portable/pull/73
             pgo-rustflags: -Crelocation-model=static
           # Rust uses ELFv1 on big-endian 64-bit PowerPC glibc, which rust-lld
           # can't link, so cargo-portable doesn't support it.

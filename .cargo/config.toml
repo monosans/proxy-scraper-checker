@@ -23,7 +23,7 @@ X86_64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:0"
 [registry]
 global-min-publish-age = "3 days"
 
-# The illumos and Solaris targets pass `-z ignore`, which the GNU ld in cross's
-# images reports as ignored, and `linker_messages` turns that into a warning.
-[target.'cfg(any(target_os = "illumos", target_os = "solaris"))']
+# rustc passes `-z ignore` on Solaris, which the GNU ld in cross's SPARC image
+# reports as ignored, and `linker_messages` turns that into a warning.
+[target.'cfg(all(target_os = "solaris", target_arch = "sparc64"))']
 rustflags = ["-A", "linker_messages"]

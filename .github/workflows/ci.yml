@@ -33,7 +33,7 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.9.0
+      CARGO_PORTABLE_VERSION: 0.9.1
       # Links Android with cargo-portable's own sysroot and Clang, not the NDK's.
       CARGO_PORTABLE_ANDROID_BACKEND: portable
       RUST_TARGET: ${{ matrix.target }}

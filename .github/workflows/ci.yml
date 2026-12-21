@@ -37,7 +37,8 @@ jobs:
       # Links Android with cargo-portable's own sysroot and Clang, not the NDK's.
       CARGO_PORTABLE_ANDROID_BACKEND: portable
       # aws-lc-sys's own build adds the little-endian assembly to big-endian ppc64
-      # too. It's marked ELFv2, which mold rejects. Its CMake build leaves it out.
+      # too. It's marked ELFv2, which mold rejects. Its CMake build leaves it out:
+      # https://github.com/aws/aws-lc-rs/pull/1398
       AWS_LC_SYS_CMAKE_BUILDER_powerpc64_unknown_linux_gnu: 1
       RUST_TARGET: ${{ matrix.target }}
       # The oldest glibc, or Android API level, the build links against.

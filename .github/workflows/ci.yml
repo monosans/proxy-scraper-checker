@@ -33,9 +33,13 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.9.1
+      CARGO_PORTABLE_VERSION: 0.9.2-monosans.1
       # Links Android with cargo-portable's own sysroot and Clang, not the NDK's.
       CARGO_PORTABLE_ANDROID_BACKEND: portable
+      # aws-lc-sys's own build adds the little-endian assembly to big-endian ppc64
+      # too. It's marked ELFv2, which mold rejects. Its CMake build leaves it out:
+      # https://github.com/aws/aws-lc-rs/pull/1398
+      AWS_LC_SYS_CMAKE_BUILDER_powerpc64_unknown_linux_gnu: 1
       RUST_TARGET: ${{ matrix.target }}
       # The oldest glibc, or Android API level, the build links against.
       TARGET_SUFFIX: ${{ matrix.min && format('.{0}', matrix.min) || '' }}
@@ -242,10 +246,15 @@ jobs:
             # https://github.com/llvm/llvm-project/issues/254718
             pgo-rustflags: -Crelocation-model=static
           # Rust uses ELFv1 on big-endian 64-bit PowerPC glibc, which rust-lld
-          # can't link, so cargo-portable doesn't support it.
+          # can't link, so cargo-portable links it with mold.
           - target: powerpc64-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
+            min: "2.17"
+            mold: true
+            pgo: true
+            pgo-qemu: qemu-ppc64
+            pgo-qemu-libc: ppc64
           - target: powerpc64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: portable
@@ -291,10 +300,15 @@ jobs:
             docker: "s390x"
             pgo: true
             pgo-platform: linux/s390x
-          # cargo-portable doesn't support SPARC.
+          # rust-lld can't link SPARC, so cargo-portable links it with mold.
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
+            min: "2.23"
+            mold: true
+            pgo: true
+            pgo-qemu: qemu-sparc64
+            pgo-qemu-libc: sparc64
           - target: sparcv9-sun-solaris
             runner: ubuntu-26.04
             builder: cross
@@ -374,6 +388,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/install_cargo_portable.sh
+      - if: ${{ matrix.mold }}
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: mold
+          fallback: none
       - if: ${{ matrix.rustflags }}
         shell: bash
         env:

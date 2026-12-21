@@ -234,13 +234,6 @@ jobs:
             pgo: true
             pgo-qemu: qemu-ppc
             pgo-qemu-libc: powerpc
-            # With fat LTO, the profile counters' GOT entries give the one
-            # object a .got2 of about 110 KiB. LLVM's 32-bit PowerPC PIC code
-            # reaches only 64 KiB of it from r30, and the farther offsets wrap
-            # without an error, so an instrumented PIE crashes in main. The
-            # instrumented build isn't a PIE, so it needs no GOT:
-            # https://github.com/llvm/llvm-project/issues/254718
-            pgo-rustflags: -Crelocation-model=static
           # Rust uses ELFv1 on big-endian 64-bit PowerPC glibc, which rust-lld
           # can't link, so cargo-portable doesn't support it.
           - target: powerpc64-unknown-linux-gnu
@@ -390,7 +383,7 @@ jobs:
           export "CFLAGS_${RUST_TARGET//-/_}=-fprofile-generate"
           cargo +beta portable build --features tui --release --target "${RUST_TARGET}${TARGET_SUFFIX}" --locked
         env:
-          RUSTFLAGS: -Cprofile-generate ${{ matrix.rustflags }} ${{ matrix.pgo-rustflags }}
+          RUSTFLAGS: -Cprofile-generate ${{ matrix.rustflags }}
       - if: ${{ matrix.pgo && matrix.builder == 'cargo' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash

@@ -33,7 +33,7 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.9.2-monosans.1
+      CARGO_PORTABLE_VERSION: 0.10.2
       # Links Android with cargo-portable's own sysroot and Clang, not the NDK's.
       CARGO_PORTABLE_ANDROID_BACKEND: portable
       # aws-lc-sys's own build adds the little-endian assembly to big-endian ppc64
@@ -79,7 +79,6 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
             pgo: true
             pgo-android-api: 35
             pgo-android-arch: x86_64
@@ -105,7 +104,6 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
             pgo: true
             pgo-android-api: 30
             pgo-android-arch: x86
@@ -152,7 +150,6 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
             pgo: true
             pgo-android-api: 30
             pgo-android-arch: x86
@@ -194,7 +191,6 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
             pgo: true
             pgo-android-api: 30
             pgo-android-arch: x86
@@ -316,7 +312,6 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
             pgo: true
             pgo-android-api: 30
             pgo-android-arch: x86
@@ -330,7 +325,6 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
             pgo: true
             pgo-android-api: 35
             pgo-android-arch: x86_64
@@ -544,18 +538,16 @@ jobs:
           fi
       # The .<version> suffix links the gnu targets against the oldest glibc
       # Rust supports on the target, so the binaries also start on old
-      # distributions. --audit fails the build if a binary needs a newer glibc
-      # or doesn't match the architecture and loader of its target. It doesn't
-      # take Android, which links against API level 21 (Android 5), the oldest
-      # Rust supports.
+      # distributions. Android links against API level 21 (Android 5), the
+      # oldest Rust supports. --audit fails the build if a binary needs a newer
+      # glibc or Android, or doesn't match the architecture and loader of its
+      # target.
       # FreeBSD and NetBSD get the oldest release cargo-portable supports: 14,
       # the oldest FreeBSD still maintained, and NetBSD 10.1. illumos and
       # Solaris link against the illumos sysroot of Rust's own builds, which
       # Solaris 11.4 runs.
       - if: ${{ matrix.builder == 'portable' }}
-        env:
-          AUDIT: ${{ !matrix.no-audit && '--audit' || '' }}
-        run: cargo +beta portable build ${AUDIT} --features tui --release --target "${RUST_TARGET}${TARGET_SUFFIX}" --locked
+        run: cargo +beta portable build --audit --features tui --release --target "${RUST_TARGET}${TARGET_SUFFIX}" --locked
       - if: ${{ matrix.builder == 'cargo' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash

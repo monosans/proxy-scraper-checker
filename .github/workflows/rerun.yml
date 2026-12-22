@@ -20,6 +20,8 @@ jobs:
       # A cancelled run stays as it is, and so does a run that a newer run of
       # the same branch has replaced: rerunning it would waste the runners or
       # deploy an older commit. A fork's branch of the same name doesn't count.
+      # A job cancelled before its first step never got a runner, and an instant
+      # rerun would meet the same shortage, so it waits longer on each attempt.
       - shell: bash
         run: |
           while true; do
@@ -27,6 +29,18 @@ jobs:
             [[ $(jq -r .status <<< "$run") == completed ]] && break
             sleep 10
           done
+          [[ $(jq -r .conclusion <<< "$run") == failure ]] || exit 0
+          starved=$(
+            gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" |
+              jq --slurp 'any(.[].jobs[]; .conclusion == "cancelled" and .steps == [])'
+          )
+          if [[ $starved == true ]]; then
+            attempt=$(jq .run_attempt <<< "$run")
+            sleep "${attempt}0m"
+            # Somebody may have rerun it by hand meanwhile.
+            run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+            [[ $(jq .run_attempt <<< "$run") == "$attempt" ]] || exit 0
+          fi
           newest=$(
             gh api --paginate --method GET "repos/$GH_REPO/actions/workflows/$(jq .workflow_id <<< "$run")/runs" \
               -f branch="$(jq -r .head_branch <<< "$run")" \
@@ -35,7 +49,7 @@ jobs:
               jq --slurp --argjson run "$run" \
                 '[.[].workflow_runs[] | select(.head_repository.id == $run.head_repository.id)][0].id'
           )
-          if [[ $(jq -r .conclusion <<< "$run") == failure && $newest == "$RUN_ID" ]]; then
+          if [[ $newest == "$RUN_ID" ]]; then
             gh run rerun "$RUN_ID" --failed
           fi
         env:

@@ -913,14 +913,26 @@ jobs:
           UV_EXCLUDE_NEWER: 3 days
   rerun:
     # Reruns the failed jobs up to three times, which gets past flaky tests and
-    # runners that never picked a job up. The Rerun workflow waits for this run
-    # to finish. A fork's pull request is left out: its token is read-only.
+    # runners that never picked a job up. A job no runner picked up is
+    # `abandoned`: failure() doesn't count it and only a direct `needs` shows
+    # it, so every job is listed there. The Rerun workflow waits for this run to
+    # finish. A fork's pull request is left out: its token is read-only.
     if: >-
-      ${{ failure() && github.run_attempt < 4 && (github.event_name != 'pull_request'
+      ${{ (failure() || contains(needs.*.result, 'abandoned')) && github.run_attempt < 4
+      && (github.event_name != 'pull_request'
       || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs:
+      - build
+      - build-docker
       - check
+      - clippy
+      - licenses
+      - pre-commit
       - release
+      - rustfmt
+      - test
+      - upload-docker-manifest
+      - upload-docker-prebuilt
     runs-on: ubuntu-26.04
     permissions:
       actions: write # to start the Rerun workflow

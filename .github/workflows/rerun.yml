@@ -30,28 +30,29 @@ jobs:
             sleep 10
           done
           [[ $(jq -r .conclusion <<< "$run") == failure ]] || exit 0
-          starved=$(
-            gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" |
-              jq --slurp 'any(.[].jobs[]; .conclusion == "cancelled" and .steps == [])'
-          )
-          if [[ $starved == true ]]; then
-            attempt=$(jq .run_attempt <<< "$run")
-            sleep "${attempt}0m"
-            # Somebody may have rerun it by hand meanwhile.
-            run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
-            [[ $(jq .run_attempt <<< "$run") == "$attempt" ]] || exit 0
-          fi
-          newest=$(
+
+          newest() {
             gh api --paginate --method GET "repos/$GH_REPO/actions/workflows/$(jq .workflow_id <<< "$run")/runs" \
               -f branch="$(jq -r .head_branch <<< "$run")" \
               -f event="$(jq -r .event <<< "$run")" \
               -f created=">=$(jq -r .created_at <<< "$run")" |
               jq --slurp --argjson run "$run" \
                 '[.[].workflow_runs[] | select(.head_repository.id == $run.head_repository.id)][0].id'
+          }
+          [[ $(newest) == "$RUN_ID" ]] || exit 0
+
+          starved=$(
+            gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" |
+              jq --slurp 'any(.[].jobs[]; .conclusion == "cancelled" and .steps == [])'
           )
-          if [[ $newest == "$RUN_ID" ]]; then
-            gh run rerun "$RUN_ID" --failed
+          if [[ $starved == true ]]; then
+            attempt=$(jq .run_attempt <<< "$run")
+            sleep "$((attempt < 3 ? attempt : 3))0m"
+            # Somebody may have rerun or replaced it meanwhile.
+            [[ $(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .run_attempt) == "$attempt" ]] || exit 0
+            [[ $(newest) == "$RUN_ID" ]] || exit 0
           fi
+          gh run rerun "$RUN_ID" --failed
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}

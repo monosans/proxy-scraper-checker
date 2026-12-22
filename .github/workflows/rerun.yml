@@ -13,7 +13,7 @@ permissions: {}
 jobs:
   rerun:
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: write # to rerun the failed jobs
     steps:
@@ -39,7 +39,8 @@ jobs:
               jq --slurp --argjson run "$run" \
                 '[.[].workflow_runs[] | select(.head_repository.id == $run.head_repository.id)][0].id'
           }
-          [[ $(newest) == "$RUN_ID" ]] || exit 0
+          newest_id=$(newest)
+          [[ $newest_id == "$RUN_ID" ]] || exit 0
 
           starved=$(
             gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" |
@@ -49,8 +50,9 @@ jobs:
             attempt=$(jq .run_attempt <<< "$run")
             sleep "$((attempt < 3 ? attempt : 3))0m"
             # Somebody may have rerun or replaced it meanwhile.
-            [[ $(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .run_attempt) == "$attempt" ]] || exit 0
-            [[ $(newest) == "$RUN_ID" ]] || exit 0
+            latest_attempt=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .run_attempt)
+            newest_id=$(newest)
+            [[ $latest_attempt == "$attempt" && $newest_id == "$RUN_ID" ]] || exit 0
           fi
           gh run rerun "$RUN_ID" --failed
         env:

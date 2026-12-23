@@ -41,19 +41,20 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // auto-allocator replaces the system allocator where that measurably lowers
 // peak RSS or CPU time without a large cost in the other, each allocator built
 // with its own PGO profile. On glibc the system allocator had the lowest peak
-// RSS: jemalloc returning freed pages at once took 2-15% more for at most 6%
+// RSS: jemalloc returning freed pages at once took 0-15% more for at most 6%
 // less CPU (and 10% more on scrape on aarch64), mimalloc without transparent
-// huge pages 19-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-12%
+// huge pages 10-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-12%
 // more for 0-7% less CPU, within the runners' noise. FreeBSD and NetBSD ship
 // jemalloc as their libc allocator already, and Android ships Scudo (jemalloc
 // on low-memory devices).
 
-// macOS: 12-58% lower peak RSS than libmalloc, and the override also takes over
-// malloc for the C dependencies (aws-lc).
+// macOS: 7-20% lower peak RSS than libmalloc on arm64, up to 57% on x86_64, and
+// the override also takes over malloc for the C dependencies (aws-lc). mimalloc
+// took 11-27% more on scrape and tls on arm64 for at most 3% less CPU.
 //
 // musl on x86_64 and aarch64: 8-22% less CPU than mallocng on check, live and
 // tls. Returning freed pages at once (.cargo/config.toml) keeps its peak RSS
-// within 8% of mallocng's, against 40% more on scrape without it. On aarch64
+// within 9% of mallocng's, against 40% more on scrape without it. On aarch64
 // it's built for 64 KiB pages, so it runs on 16 and 64 KiB page kernels too.
 // The other musl targets weren't measured and keep mallocng.
 #[cfg(all(
@@ -67,14 +68,14 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static GLOBAL: tikv_jemallocator_auto::Jemalloc = tikv_jemallocator_auto::Jemalloc;
 
 // Windows on arm64: mimalloc with an immediate purge had 6-13% lower peak RSS
-// than the system heap on the check and tls workloads and 3% more on scrape.
+// than the system heap on check, live and tls and 3% more on scrape.
 // aws-lc keeps the C runtime's malloc, since mimalloc can't override it there.
 #[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
 #[global_allocator]
 static GLOBAL: mimalloc_auto::MiMalloc = mimalloc_auto::MiMalloc;
 
 // mimalloc returns freed memory to the OS after a second by default, about the
-// length of a run, so the peak kept everything freed before it: up to 23% more
+// length of a run, so the peak kept everything freed before it: up to 7% more
 // peak RSS than purging at once, with no measurable time cost.
 #[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
 fn purge_mimalloc_at_once() {

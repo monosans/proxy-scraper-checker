@@ -43,8 +43,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // with its own PGO profile. On glibc the system allocator had the lowest peak
 // RSS: jemalloc returning freed pages at once took 0-15% more for at most 6%
 // less CPU (and 10% more on scrape on aarch64), mimalloc without transparent
-// huge pages 10-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-12%
-// more for 0-7% less CPU, within the runners' noise. FreeBSD and NetBSD ship
+// huge pages 10-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-11%
+// more for 2-5% less CPU, within the runners' noise. FreeBSD and NetBSD ship
 // jemalloc as their libc allocator already, and Android ships Scudo (jemalloc
 // on low-memory devices).
 

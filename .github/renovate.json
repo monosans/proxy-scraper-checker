@@ -21,6 +21,15 @@
     },
     {
       "customType": "regex",
+      "description": "The OpenHarmony image that the PGO training runs in",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.yml$/"],
+      "matchStrings": [
+        "(?<depName>docker\\.io/hqzing/dockerharmony):(?<currentValue>[^@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
       "description": "Keep the User-Agent on the current stable Chrome. Its reduced form only carries the major version",
       "managerFilePatterns": ["/^config\\.toml$/"],
       "matchStrings": ["Chrome/(?<currentValue>\\d+)\\.0\\.0\\.0"],

@@ -33,7 +33,7 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.10.3
+      CARGO_PORTABLE_VERSION: 0.11.0
       # Links Android with cargo-portable's own sysroot and Clang, not the NDK's.
       CARGO_PORTABLE_ANDROID_BACKEND: portable
       # aws-lc-sys's own build adds the little-endian assembly to big-endian ppc64
@@ -48,7 +48,6 @@ jobs:
     # - cargo: the platform's own, on a runner of that platform.
     # - portable: cargo-portable, which compiles C with a Clang built on the
     #   LLVM of the rustc in use and links with rustc's own rust-lld.
-    # - cross: Docker images with GCC, for the targets that have nothing newer.
     strategy:
       matrix:
         include:
@@ -96,6 +95,11 @@ jobs:
             pgo: true
             pgo-platform: linux/arm64
           - target: aarch64-unknown-linux-musl
+            runner: ubuntu-26.04
+            builder: portable
+            pgo: true
+            pgo-platform: linux/arm64
+          - target: aarch64-unknown-linux-ohos
             runner: ubuntu-26.04
             builder: portable
             pgo: true
@@ -177,6 +181,11 @@ jobs:
             builder: portable
             pgo: true
             pgo-platform: linux/arm/v7
+          # Panics at startup: libc has 64-bit times there, but calls the 32-bit
+          # clock_gettime.
+          # - target: armv7-unknown-linux-ohos
+          #   runner: ubuntu-26.04
+          #   builder: portable
           - target: i586-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
@@ -307,7 +316,8 @@ jobs:
             pgo-qemu-libc: sparc64
           - target: sparcv9-sun-solaris
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
+            mold: true
           - target: thumbv7neon-linux-androideabi
             runner: ubuntu-26.04
             builder: portable
@@ -359,6 +369,11 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             pgo: true
+          - target: x86_64-unknown-linux-ohos
+            runner: ubuntu-26.04
+            builder: portable
+            pgo: true
+            pgo-platform: linux/amd64
           - target: x86_64-unknown-netbsd
             runner: ubuntu-26.04
             builder: portable
@@ -372,12 +387,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install beta --profile minimal --target "${RUST_TARGET}" --no-self-update
         shell: bash
-      - if: ${{ matrix.builder == 'cross' }}
-        run: cargo +beta install cross --git https://github.com/cross-rs/cross --locked
-        env:
-          CARGO_BUILD_WARNINGS: allow
-      - if: ${{ matrix.builder == 'cross' }}
-        run: cross +beta build --features tui --release --target "${RUST_TARGET}" --locked
       - if: ${{ matrix.builder == 'portable' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -420,14 +429,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-user \
             ${LIBC:+"libc6-${LIBC}-cross" "libgcc-s1-${LIBC}-cross"}
-      # The musl builds are static and run under QEMU as they are. The gnu ones
-      # need a glibc of their architecture: in a container that can write only
-      # the output and the profiles, not the sources of the final build, or
-      # from Ubuntu's cross packages, where QEMU_LD_PREFIX points QEMU.
+      # The musl builds are static and run under QEMU as they are. The gnu and
+      # OpenHarmony ones need a libc of their architecture and system: in a
+      # container that can write only the output and the profiles, not the
+      # sources of the final build, or from Ubuntu's cross packages, where
+      # QEMU_LD_PREFIX points QEMU.
       - if: ${{ matrix.pgo && !matrix.pgo-android-api && !matrix.pgo-vm }}
         shell: bash
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+          PGO_IMAGE: ${{ endsWith(matrix.target, '-ohos') && 'docker.io/hqzing/dockerharmony:main@sha256:8fbf39af3e84245f2544f378febaa5e25b10d5b1b3a0db07d919a36e2ec502a7' || 'docker.io/debian:trixie-slim' }}
           PGO_PLATFORM: ${{ matrix.pgo-platform }}
           PGO_QEMU: ${{ matrix.pgo-qemu }}
           PGO_QEMU_LIBC: ${{ matrix.pgo-qemu-libc }}
@@ -437,14 +448,14 @@ jobs:
           PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         run: |
           exe="target/${RUST_TARGET}/release/${EXECUTABLE}"
-          if [[ -n "${PGO_PLATFORM}" && "${RUST_TARGET}" == *-gnu* ]]; then
+          if [[ -n "${PGO_PLATFORM}" && "${RUST_TARGET}" =~ -(gnu|ohos) ]]; then
             mkdir -p out pgo
             .github/scripts/pgo_train.sh "${exe}" docker run --rm --platform "${PGO_PLATFORM}" \
               ${PGO_SECCOMP:+--security-opt "${PGO_SECCOMP}"} --user "$(id -u):$(id -g)" \
               --network host --volume "${PWD}:${PWD}:ro" --volume "${PWD}/out:${PWD}/out" \
               --volume "${PWD}/pgo:${PWD}/pgo" --workdir "${PWD}" \
               --env LLVM_PROFILE_FILE --env PROXY_SCRAPER_CHECKER_CONFIG --env SSL_CERT_FILE \
-              docker.io/debian:trixie-slim
+              "${PGO_IMAGE}"
           else
             if [[ -n "${PGO_QEMU_LIBC}" ]]; then
               export QEMU_LD_PREFIX="/usr/${RUST_TARGET/-unknown/}"

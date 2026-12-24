@@ -8,7 +8,7 @@ It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each
 
 ## Features
 
-- Async Rust, shipped as a single binary for Windows, Linux, macOS, Android, FreeBSD, NetBSD, illumos and Solaris. Nothing to install.
+- Async Rust, shipped as a single binary for Windows, Linux, macOS, Android, FreeBSD, NetBSD, illumos, Solaris and OpenHarmony. Nothing to install.
 - Proxies are pattern-matched out of raw text, HTML or JSON, so sources need no cleanup as long as host and port stay together. `scheme://user:pass@host:port` and CIDR ranges are understood, from URLs or local files.
 - Every proxy has to fetch a real URL _in full_ to survive, so ones that connect and then stall get dropped. Results are deduplicated across sources.
 - Each working proxy comes with its response time, and with its exit IP when `check_url` returns one. ASN and city-level geolocation are looked up in offline MaxMind databases, so there are no per-proxy API calls.
@@ -290,6 +290,37 @@ It runs on Android 5.0 and newer. The script picks the right archive by itself. 
 
 [sparcv9-sun-solaris]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-sparcv9-sun-solaris.zip
 [x86_64-pc-solaris]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-x86_64-pc-solaris.zip
+
+</details>
+
+<details>
+<summary>OpenHarmony / HarmonyOS PC</summary>
+
+1. Run `uname -m` and download the archive from the matching row.
+
+   | `uname -m` | Download                               |
+   | ---------- | -------------------------------------- |
+   | `aarch64`  | [Download][aarch64-unknown-linux-ohos] |
+   | `x86_64`   | [Download][x86_64-unknown-linux-ohos]  |
+
+2. Extract the archive to a dedicated folder.
+
+3. Edit `config.toml`.
+
+4. HarmonyOS PC runs only signed programs, and so do some OpenHarmony devices. Sign it there with `binary-sign-tool` from the OpenHarmony SDK:
+
+   ```bash
+   binary-sign-tool sign -inFile proxy-scraper-checker -outFile proxy-scraper-checker -selfSign 1
+   ```
+
+5. Run it from that folder:
+
+   ```bash
+   ./proxy-scraper-checker
+   ```
+
+[aarch64-unknown-linux-ohos]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-aarch64-unknown-linux-ohos.zip
+[x86_64-unknown-linux-ohos]: https://github.com/monosans/proxy-scraper-checker/releases/latest/download/proxy-scraper-checker-binary-x86_64-unknown-linux-ohos.zip
 
 </details>
 

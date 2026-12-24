@@ -307,7 +307,7 @@ It runs on Android 5.0 and newer. The script picks the right archive by itself. 
 
 3. Edit `config.toml`.
 
-4. HarmonyOS PC runs only signed programs, so sign it with `binary-sign-tool` from the OpenHarmony SDK. OpenHarmony itself doesn't need this.
+4. HarmonyOS PC runs only signed programs, and so do some OpenHarmony devices. Sign it there with `binary-sign-tool` from the OpenHarmony SDK:
 
    ```bash
    binary-sign-tool sign -inFile proxy-scraper-checker -outFile proxy-scraper-checker -selfSign 1

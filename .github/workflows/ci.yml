@@ -973,7 +973,7 @@ jobs:
             runner: ubuntu-26.04
             features: ""
           # mimalloc only ships on Windows arm64, which no test job runs, so
-          # this is the job its digest updates automerge on the strength of.
+          # this is the job its updates automerge on the strength of.
           # Without the default features, like every allocator feature: next
           # to auto-allocator's own declaration of mimalloc cargo refuses the
           # crate under two names.

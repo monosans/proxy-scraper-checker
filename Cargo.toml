@@ -52,9 +52,7 @@ log = { version = "=0.4.35", features = [
   "std",
 ] }
 maxminddb = { version = "=0.34.0", features = ["mmap"] }
-# Microsoft keeps these bindings in the mimalloc repository and doesn't publish
-# them on crates.io. main3, the default branch Renovate follows, is stable v3.
-mimalloc = { git = "https://github.com/microsoft/mimalloc", rev = "2ee7ccfd8929cb22178d678b9855fdf1b10327b0", optional = true }
+mimalloc = { version = "=3.7.3", optional = true }
 parking_lot = "=0.13.0"
 rapidhash = { version = "=4.5.1", features = ["unsafe"] }
 ratatui = { version = "=0.30.2", default-features = false, features = [
@@ -108,7 +106,7 @@ tokio = { version = "=1.55.0", features = ["test-util"] }
 libc = "=0.2.192"
 
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
-mimalloc-auto = { package = "mimalloc", git = "https://github.com/microsoft/mimalloc", rev = "2ee7ccfd8929cb22178d678b9855fdf1b10327b0", optional = true }
+mimalloc-auto = { package = "mimalloc", version = "=3.7.3", optional = true }
 
 [target.'cfg(any(target_os = "macos", all(target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
 tikv-jemallocator-auto = { package = "tikv-jemallocator", version = "=0.8.0", default-features = false, features = [

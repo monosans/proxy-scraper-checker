@@ -13,13 +13,15 @@ permissions: {}
 jobs:
   rerun:
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: write # to rerun the failed jobs
     steps:
       # A cancelled run stays as it is, and so does a run that a newer run of
       # the same branch has replaced: rerunning it would waste the runners or
       # deploy an older commit. A fork's branch of the same name doesn't count.
+      # A job cancelled before its first step never got a runner, and an instant
+      # rerun would meet the same shortage, so it waits longer on each attempt.
       - shell: bash
         run: |
           while true; do
@@ -27,17 +29,32 @@ jobs:
             [[ $(jq -r .status <<< "$run") == completed ]] && break
             sleep 10
           done
-          newest=$(
+          [[ $(jq -r .conclusion <<< "$run") == failure ]] || exit 0
+
+          newest() {
             gh api --paginate --method GET "repos/$GH_REPO/actions/workflows/$(jq .workflow_id <<< "$run")/runs" \
               -f branch="$(jq -r .head_branch <<< "$run")" \
               -f event="$(jq -r .event <<< "$run")" \
               -f created=">=$(jq -r .created_at <<< "$run")" |
               jq --slurp --argjson run "$run" \
                 '[.[].workflow_runs[] | select(.head_repository.id == $run.head_repository.id)][0].id'
+          }
+          newest_id=$(newest)
+          [[ $newest_id == "$RUN_ID" ]] || exit 0
+
+          starved=$(
+            gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" |
+              jq --slurp 'any(.[].jobs[]; .conclusion == "cancelled" and .steps == [])'
           )
-          if [[ $(jq -r .conclusion <<< "$run") == failure && $newest == "$RUN_ID" ]]; then
-            gh run rerun "$RUN_ID" --failed
+          if [[ $starved == true ]]; then
+            attempt=$(jq .run_attempt <<< "$run")
+            sleep "$((attempt < 3 ? attempt : 3))0m"
+            # Somebody may have rerun or replaced it meanwhile.
+            latest_attempt=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .run_attempt)
+            newest_id=$(newest)
+            [[ $latest_attempt == "$attempt" && $newest_id == "$RUN_ID" ]] || exit 0
           fi
+          gh run rerun "$RUN_ID" --failed
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}

@@ -33,9 +33,13 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.8.1
+      CARGO_PORTABLE_VERSION: 0.11.2
       # Links Android with cargo-portable's own sysroot and Clang, not the NDK's.
       CARGO_PORTABLE_ANDROID_BACKEND: portable
+      # aws-lc-sys's own build adds the little-endian assembly to big-endian ppc64
+      # too. It's marked ELFv2, which mold rejects. Its CMake build leaves it out:
+      # https://github.com/aws/aws-lc-rs/pull/1398
+      AWS_LC_SYS_CMAKE_BUILDER_powerpc64_unknown_linux_gnu: 1
       RUST_TARGET: ${{ matrix.target }}
       # The oldest glibc, or Android API level, the build links against.
       TARGET_SUFFIX: ${{ matrix.min && format('.{0}', matrix.min) || '' }}
@@ -44,7 +48,6 @@ jobs:
     # - cargo: the platform's own, on a runner of that platform.
     # - portable: cargo-portable, which compiles C with a Clang built on the
     #   LLVM of the rustc in use and links with rustc's own rust-lld.
-    # - cross: Docker images with GCC, for the targets that have nothing newer.
     strategy:
       matrix:
         include:
@@ -75,10 +78,15 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
+            pgo: true
+            pgo-android-api: 35
+            pgo-android-arch: x86_64
           - target: aarch64-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-vm: freebsd
+            pgo-vm-arch: aarch64
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
@@ -91,11 +99,18 @@ jobs:
             builder: portable
             pgo: true
             pgo-platform: linux/arm64
+          - target: aarch64-unknown-linux-ohos
+            runner: ubuntu-26.04
+            builder: portable
+            pgo: true
+            pgo-platform: linux/arm64
           - target: arm-linux-androideabi
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           # The loader of ARM glibc before 2.23 misreads binaries linked with
           # `-z now` (glibc bug 14341), so cargo-portable binds them lazily and
           # warns that it overrides the `-z now` of full RELRO. Partial RELRO
@@ -117,25 +132,37 @@ jobs:
           - target: arm-unknown-linux-musleabi
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-platform: linux/arm/v5
           - target: arm-unknown-linux-musleabihf
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-platform: linux/arm/v7
           - target: armv5te-unknown-linux-gnueabi
             runner: ubuntu-26.04
             builder: portable
             min: "2.23"
+            pgo: true
+            pgo-platform: linux/arm/v5
           - target: armv5te-unknown-linux-musleabi
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-platform: linux/arm/v5
           - target: armv7-linux-androideabi
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           - target: armv7-unknown-linux-gnueabi
             runner: ubuntu-26.04
             builder: portable
             min: "2.27"
+            pgo: true
+            pgo-platform: linux/arm/v5
           - target: armv7-unknown-linux-gnueabihf
             runner: ubuntu-26.04
             builder: portable
@@ -147,24 +174,40 @@ jobs:
           - target: armv7-unknown-linux-musleabi
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-platform: linux/arm/v5
           - target: armv7-unknown-linux-musleabihf
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-platform: linux/arm/v7
+          # Panics at startup: libc has 64-bit times there, but calls the 32-bit
+          # clock_gettime.
+          # - target: armv7-unknown-linux-ohos
+          #   runner: ubuntu-26.04
+          #   builder: portable
           - target: i586-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
             min: "2.17"
+            pgo: true
+            pgo-platform: linux/386
           - target: i586-unknown-linux-musl
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
           - target: i686-linux-android
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           - target: i686-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-vm: freebsd
           - target: i686-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
@@ -175,13 +218,14 @@ jobs:
           - target: i686-unknown-linux-musl
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
           - target: loongarch64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
             min: "2.36"
             pgo: true
-            # Debian's Docker images leave out loong64, so QEMU runs it with
-            # Ubuntu's cross glibc.
+            # Debian's Docker images leave out loong64 and 32-bit PowerPC, so
+            # QEMU runs this build and the powerpc one with Ubuntu's cross glibc.
             pgo-qemu: qemu-loongarch64
             pgo-qemu-libc: loong64
           # Rust links the loongarch64, powerpc64 and riscv64gc musl targets
@@ -196,11 +240,26 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             min: "2.17"
+            pgo: true
+            pgo-qemu: qemu-ppc
+            pgo-qemu-libc: powerpc
+            # With fat LTO, the profile counters' GOT entries give the one
+            # object a .got2 of about 110 KiB. LLVM's 32-bit PowerPC PIC code
+            # reaches only 64 KiB of it from r30, and the farther offsets wrap
+            # without an error, so an instrumented PIE crashes in main. The
+            # instrumented build isn't a PIE, so it needs no GOT:
+            # https://github.com/llvm/llvm-project/issues/254718
+            pgo-rustflags: -Crelocation-model=static
           # Rust uses ELFv1 on big-endian 64-bit PowerPC glibc, which rust-lld
-          # can't link, so cargo-portable doesn't support it.
+          # can't link, so cargo-portable links it with mold.
           - target: powerpc64-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
+            min: "2.17"
+            mold: true
+            pgo: true
+            pgo-qemu: qemu-ppc64
+            pgo-qemu-libc: ppc64
           - target: powerpc64-unknown-linux-musl
             runner: ubuntu-26.04
             builder: portable
@@ -246,36 +305,54 @@ jobs:
             docker: "s390x"
             pgo: true
             pgo-platform: linux/s390x
-          # cargo-portable doesn't support SPARC.
+          # rust-lld can't link SPARC, so cargo-portable links it with mold.
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
+            min: "2.23"
+            mold: true
+            pgo: true
+            pgo-qemu: qemu-sparc64
+            pgo-qemu-libc: sparc64
           - target: sparcv9-sun-solaris
             runner: ubuntu-26.04
-            builder: cross
+            builder: portable
+            mold: true
           - target: thumbv7neon-linux-androideabi
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
+            pgo: true
+            pgo-android-api: 30
+            pgo-android-arch: x86
           - target: thumbv7neon-unknown-linux-gnueabihf
             runner: ubuntu-26.04
             builder: portable
             min: "2.23"
+            pgo: true
+            pgo-platform: linux/arm/v7
           - target: x86_64-linux-android
             runner: ubuntu-26.04
             builder: portable
             min: "21"
-            no-audit: true
+            pgo: true
+            pgo-android-api: 35
+            pgo-android-arch: x86_64
           - target: x86_64-pc-solaris
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-vm: solaris
           - target: x86_64-unknown-freebsd
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-vm: freebsd
           - target: x86_64-unknown-illumos
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-vm: omnios
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-26.04
             builder: portable
@@ -292,9 +369,16 @@ jobs:
             runner: ubuntu-26.04
             builder: portable
             pgo: true
+          - target: x86_64-unknown-linux-ohos
+            runner: ubuntu-26.04
+            builder: portable
+            pgo: true
+            pgo-platform: linux/amd64
           - target: x86_64-unknown-netbsd
             runner: ubuntu-26.04
             builder: portable
+            pgo: true
+            pgo-vm: netbsd
       fail-fast: false
     runs-on: ${{ matrix.runner }}
     steps:
@@ -303,16 +387,15 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install beta --profile minimal --target "${RUST_TARGET}" --no-self-update
         shell: bash
-      - if: ${{ matrix.builder == 'cross' }}
-        run: cargo +beta install cross --git https://github.com/cross-rs/cross --locked
-        env:
-          CARGO_BUILD_WARNINGS: allow
-      - if: ${{ matrix.builder == 'cross' }}
-        run: cross +beta build --features tui --release --target "${RUST_TARGET}" --locked
       - if: ${{ matrix.builder == 'portable' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/install_cargo_portable.sh
+      - if: ${{ matrix.mold }}
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: mold
+          fallback: none
       - if: ${{ matrix.rustflags }}
         shell: bash
         env:
@@ -322,13 +405,14 @@ jobs:
       # workloads, and the release build below is compiled with the profile it
       # records. cargo-portable's Clang runs on rustc's LLVM, so aws-lc and
       # jemalloc are instrumented too, which makes TLS handshakes about 1.3%
-      # cheaper.
+      # cheaper. Where rustup's std has no LLVM profile runtime, as on most
+      # 32-bit ARM and x86 targets, cargo-portable builds one.
       - if: ${{ matrix.pgo && matrix.builder == 'portable' }}
         run: |
           export "CFLAGS_${RUST_TARGET//-/_}=-fprofile-generate"
           cargo +beta portable build --features tui --release --target "${RUST_TARGET}${TARGET_SUFFIX}" --locked
         env:
-          RUSTFLAGS: -Cprofile-generate ${{ matrix.rustflags }}
+          RUSTFLAGS: -Cprofile-generate ${{ matrix.rustflags }} ${{ matrix.pgo-rustflags }}
       - if: ${{ matrix.pgo && matrix.builder == 'cargo' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash
@@ -345,34 +429,107 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-user \
             ${LIBC:+"libc6-${LIBC}-cross" "libgcc-s1-${LIBC}-cross"}
-      # The musl builds are static and run under QEMU as they are. The gnu ones
-      # need a glibc of their architecture: in a container that can write only
-      # the output and the profiles, not the sources of the final build, or
-      # from Ubuntu's cross packages, where QEMU_LD_PREFIX points QEMU.
-      - if: ${{ matrix.pgo }}
+      # The musl builds are static and run under QEMU as they are. The gnu and
+      # OpenHarmony ones need a libc of their architecture and system: in a
+      # container that can write only the output and the profiles, not the
+      # sources of the final build, or from Ubuntu's cross packages, where
+      # QEMU_LD_PREFIX points QEMU.
+      - if: ${{ matrix.pgo && !matrix.pgo-android-api && !matrix.pgo-vm }}
         shell: bash
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+          PGO_IMAGE: ${{ endsWith(matrix.target, '-ohos') && 'docker.io/hqzing/dockerharmony:main@sha256:8fbf39af3e84245f2544f378febaa5e25b10d5b1b3a0db07d919a36e2ec502a7' || 'docker.io/debian:trixie-slim' }}
           PGO_PLATFORM: ${{ matrix.pgo-platform }}
           PGO_QEMU: ${{ matrix.pgo-qemu }}
           PGO_QEMU_LIBC: ${{ matrix.pgo-qemu-libc }}
           PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         run: |
           exe="target/${RUST_TARGET}/release/${EXECUTABLE}"
-          if [[ -n "${PGO_PLATFORM}" && "${RUST_TARGET}" == *-gnu* ]]; then
+          if [[ -n "${PGO_PLATFORM}" && "${RUST_TARGET}" =~ -(gnu|ohos) ]]; then
             mkdir -p out pgo
             .github/scripts/pgo_train.sh "${exe}" docker run --rm --platform "${PGO_PLATFORM}" \
               --user "$(id -u):$(id -g)" \
               --network host --volume "${PWD}:${PWD}:ro" --volume "${PWD}/out:${PWD}/out" \
               --volume "${PWD}/pgo:${PWD}/pgo" --workdir "${PWD}" \
               --env LLVM_PROFILE_FILE --env PROXY_SCRAPER_CHECKER_CONFIG --env SSL_CERT_FILE \
-              docker.io/debian:trixie-slim
+              "${PGO_IMAGE}"
           else
             if [[ -n "${PGO_QEMU_LIBC}" ]]; then
               export QEMU_LD_PREFIX="/usr/${RUST_TARGET/-unknown/}"
             fi
             .github/scripts/pgo_train.sh "${exe}" ${PGO_QEMU:+"${PGO_QEMU}"}
           fi
+      - if: ${{ matrix.pgo-android-api }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # The Android builds train in the emulator. Its x86 images run the ARM
+      # builds too: API 35 runs arm64 and API 30 32-bit ARM, through Android's
+      # own translation.
+      - if: ${{ matrix.pgo-android-api }}
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+        with:
+          api-level: ${{ matrix.pgo-android-api }}
+          arch: ${{ matrix.pgo-android-arch }}
+          target: google_apis
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          script: adb wait-for-device && .github/scripts/pgo_train.sh "target/${RUST_TARGET}/release/${EXECUTABLE}" .github/scripts/adb_run.sh
+      # The BSD, illumos and Solaris builds train in a VM of their system, which
+      # gets a copy of the working directory and sends it back with the
+      # profiles. target/ waits outside it, so only the instrumented binary goes
+      # along. The 32-bit FreeBSD build runs on the 64-bit system's lib32.
+      - if: ${{ matrix.pgo-vm }}
+        run: |
+          cp "target/${RUST_TARGET}/release/${EXECUTABLE}" pgo-exe
+          mv target "${RUNNER_TEMP}/target"
+      - if: ${{ matrix.pgo-vm == 'freebsd' }}
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+        with:
+          release: "14.4"
+          arch: ${{ matrix.pgo-vm-arch }}
+          envs: LLVM_PROFILE_FILE
+          prepare: pkg install -y bash python3
+          run: bash .github/scripts/pgo_train.sh ./pgo-exe
+      - if: ${{ matrix.pgo-vm == 'netbsd' }}
+        uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+        with:
+          release: "10"
+          envs: LLVM_PROFILE_FILE
+          # The image lacks the openssl.cnf that NetBSD installs from its examples.
+          prepare: |
+            [ -f /etc/openssl/openssl.cnf ] || cp /usr/share/examples/openssl/openssl.cnf /etc/openssl/
+            /usr/sbin/pkg_add bash python313
+          run: PYTHON=python3.13 bash .github/scripts/pgo_train.sh ./pgo-exe
+      # GNU seq is in /usr/gnu/bin on illumos and Solaris.
+      - if: ${{ matrix.pgo-vm == 'omnios' }}
+        uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+        with:
+          release: r151060
+          envs: LLVM_PROFILE_FILE
+          run: PATH="/usr/gnu/bin:${PATH}" bash .github/scripts/pgo_train.sh ./pgo-exe
+      - if: ${{ matrix.pgo-vm == 'solaris' }}
+        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1.4.2
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
+        with:
+          release: "11.4"
+          envs: LLVM_PROFILE_FILE
+          run: PATH="/usr/gnu/bin:${PATH}" bash .github/scripts/pgo_train.sh ./pgo-exe
+      - if: ${{ matrix.pgo-vm }}
+        run: |
+          rm pgo-exe
+          mv "${RUNNER_TEMP}/target" target
       - if: ${{ matrix.pgo }}
         shell: bash
         env:
@@ -389,18 +546,16 @@ jobs:
           fi
       # The .<version> suffix links the gnu targets against the oldest glibc
       # Rust supports on the target, so the binaries also start on old
-      # distributions. --audit fails the build if a binary needs a newer glibc
-      # or doesn't match the architecture and loader of its target. It doesn't
-      # take Android, which links against API level 21 (Android 5), the oldest
-      # Rust supports.
+      # distributions. Android links against API level 21 (Android 5), the
+      # oldest Rust supports. --audit fails the build if a binary needs a newer
+      # glibc or Android, or doesn't match the architecture and loader of its
+      # target.
       # FreeBSD and NetBSD get the oldest release cargo-portable supports: 14,
       # the oldest FreeBSD still maintained, and NetBSD 10.1. illumos and
       # Solaris link against the illumos sysroot of Rust's own builds, which
       # Solaris 11.4 runs.
       - if: ${{ matrix.builder == 'portable' }}
-        env:
-          AUDIT: ${{ !matrix.no-audit && '--audit' || '' }}
-        run: cargo +beta portable build ${AUDIT} --features tui --release --target "${RUST_TARGET}${TARGET_SUFFIX}" --locked
+        run: cargo +beta portable build --audit --features tui --release --target "${RUST_TARGET}${TARGET_SUFFIX}" --locked
       - if: ${{ matrix.builder == 'cargo' }}
         run: cargo +beta build --features tui --release --target "${RUST_TARGET}" --locked
         shell: bash
@@ -735,7 +890,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install beta --profile minimal --no-self-update
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-about
           fallback: none
@@ -766,14 +921,26 @@ jobs:
           UV_EXCLUDE_NEWER: 3 days
   rerun:
     # Reruns the failed jobs up to three times, which gets past flaky tests and
-    # runners that never picked a job up. The Rerun workflow waits for this run
-    # to finish. A fork's pull request is left out: its token is read-only.
+    # runners that never picked a job up. A job no runner picked up is
+    # `abandoned`: failure() doesn't count it and only a direct `needs` shows
+    # it, so every job is listed there. The Rerun workflow waits for this run to
+    # finish. A fork's pull request is left out: its token is read-only.
     if: >-
-      ${{ failure() && github.run_attempt < 4 && (github.event_name != 'pull_request'
+      ${{ (failure() || contains(needs.*.result, 'abandoned')) && github.run_attempt < 4
+      && (github.event_name != 'pull_request'
       || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs:
+      - build
+      - build-docker
       - check
+      - clippy
+      - licenses
+      - pre-commit
       - release
+      - rustfmt
+      - test
+      - upload-docker-manifest
+      - upload-docker-prebuilt
     runs-on: ubuntu-26.04
     permissions:
       actions: write # to start the Rerun workflow

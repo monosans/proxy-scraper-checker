@@ -392,7 +392,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/install_cargo_portable.sh
       - if: ${{ matrix.mold }}
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: mold
           fallback: none
@@ -893,7 +893,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install beta --profile minimal --no-self-update
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-about
           fallback: none

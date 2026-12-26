@@ -51,7 +51,7 @@ log = { version = "=0.4.35", features = [
   "release_max_level_debug",
   "std",
 ] }
-maxminddb = { version = "=0.34.0", features = ["mmap"] }
+maxminddb = { version = "=0.34.1", features = ["mmap"] }
 # Microsoft keeps these bindings in the mimalloc repository and doesn't publish
 # them on crates.io. main3, the default branch Renovate follows, is stable v3.
 mimalloc = { git = "https://github.com/microsoft/mimalloc", rev = "2ee7ccfd8929cb22178d678b9855fdf1b10327b0", optional = true }

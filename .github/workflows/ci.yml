@@ -392,7 +392,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/install_cargo_portable.sh
       - if: ${{ matrix.mold }}
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: mold
           fallback: none
@@ -890,7 +890,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install beta --profile minimal --no-self-update
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-about
           fallback: none
@@ -970,7 +970,7 @@ jobs:
             runner: ubuntu-26.04
             features: ""
           # mimalloc only ships on Windows arm64, which no test job runs, so
-          # this is the job its digest updates automerge on the strength of.
+          # this is the job its updates automerge on the strength of.
           # Without the default features, like every allocator feature: next
           # to auto-allocator's own declaration of mimalloc cargo refuses the
           # crate under two names.

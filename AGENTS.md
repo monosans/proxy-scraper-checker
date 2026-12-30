@@ -65,7 +65,7 @@ gh api "repos/monosans/proxy-scraper-checker/commits/$SHA/check-runs?check_name=
 # Step 2: the text of each review, with the commit it's about. CLEAN drops most of CodeRabbit's HTML and the blank lines, but not in code
 CLEAN='gsub("(?s)(?<code>`{4}.*?`{4}|`{3}.*?`{3}|~{3}.*?~{3}|`[^`\\n]+`)|<!--.*?-->|</?(?:a|br|dd|details|dl|img|li|ol|picture|source|strong|sub|summary)\\b[^>]*>"; .code // "") | gsub("(?s)(?<code>`{4}.*?`{4}|`{3}.*?`{3}|~{3}.*?~{3})|\\n\\s*\\n"; .code // "\n")'
 gh api --paginate repos/monosans/proxy-scraper-checker/pulls/$PR/reviews \
-  --jq '.[] | select(.user.login == "coderabbitai[bot]" and .body != "") | "=== " + .commit_id[:8] + (.body | split("Review info")[0] | '"$CLEAN"')'
+  --jq '.[] | select(.user.login == "coderabbitai[bot]" and .body != "") | "=== " + .commit_id[:8] + (.body | sub("(?s)^(?<text>.*)Review info</summary>.*"; .text) | '"$CLEAN"')'
 # Step 2: the open threads
 gh api graphql --paginate -f url=https://github.com/monosans/proxy-scraper-checker/pull/$PR -f query='query($url: URI!, $endCursor: String) { resource(url: $url) { ... on PullRequest {
   reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor }

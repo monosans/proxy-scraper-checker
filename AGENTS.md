@@ -39,7 +39,7 @@ A real run (`cargo run --release`) connects to thousands of public hosts. Try ch
 - Before you start, look for an open issue or pull request about the same thing. Reproduce the problem on the latest default branch, and check the docs, the tests and the changelog to see that it isn't intended.
 - One problem per pull request.
 - The title follows Conventional Commits, as in `fix: keep the last line`, and becomes the commit message.
-- Fill in `.github/pull_request_template.md`. Say how you tested the change and what came out, and claim only what you ran.
+- Fill in `.github/pull_request_template.md`. Say how you tested the change and what came out, and claim only what you ran. If a tool for one of the commands above is missing, say which checks you skipped: CI runs the linters and tests too.
 - Your work ends when the pull request is merged, not when it's opened. If you have to stop earlier, tell the person you work for what is still unanswered. Deal with the reviews of your open pull requests before you open another one.
 - The maintainer may push to your branch. Fetch before you push, and never force-push over someone else's commits.
 - If CI fails, read the log. When your change isn't the cause, say so in a comment with the line that shows it, and don't touch unrelated code to get it green.
@@ -55,13 +55,15 @@ CodeRabbit reviews the pull requests here. Every finding needs a fix or an answe
 5. **Reply in every thread, in English.** Say what you changed and in which commit, or why you leave it as it is. Answer the findings without a thread in one pull request comment that starts with `@coderabbitai`. CodeRabbit resolves the thread or argues back, and a new argument needs a new answer. Leave the resolving to CodeRabbit, and never post `@coderabbitai resolve`: it closes every thread, answered or not.
 6. **Start again from step 1.** The pull request is ready to merge when the review of your last commit is `Finished` with nothing new, every finding is fixed or answered, and CI is green.
 
-```sh
+The commands below need Bash and the [GitHub CLI](https://cli.github.com), signed in. If you don't have them, use the GitHub tools you do have, or read `commits/SHA/check-runs`, `pulls/NUMBER/reviews` and `pulls/NUMBER/comments` under `https://api.github.com/repos/monosans/proxy-scraper-checker/`. That works without signing in, up to 60 requests an hour, but doesn't show which threads are resolved. If you can't post replies, give them to the person you work for to post.
+
+````sh
 PR=123
 # Step 1: the state and title of the check on the last commit
 SHA=$(gh pr view $PR -R monosans/proxy-scraper-checker --json headRefOid --jq .headRefOid)
 gh api "repos/monosans/proxy-scraper-checker/commits/$SHA/check-runs?check_name=CodeRabbit" --jq '.check_runs[] | .status + ": " + .output.title'
-# Step 2: the text of each review, with the commit it's about
-CLEAN='gsub("(?s)<!--.*?-->|</?(a|br|dd|details|dl|img|li|ol|picture|source|strong|sub|summary)\\b[^>]*>"; "") | gsub("\\n\\s*\\n+"; "\n")'
+# Step 2: the text of each review, with the commit it's about. CLEAN drops CodeRabbit's HTML outside code
+CLEAN='gsub("(?s)(?<code>```.*?```|`[^`\\n]+`)|<!--.*?-->|</?(?:a|br|dd|details|dl|img|li|ol|picture|source|strong|sub|summary)\\b[^>]*>"; .code // "") | gsub("\\n\\s*\\n+"; "\n")'
 gh api --paginate repos/monosans/proxy-scraper-checker/pulls/$PR/reviews \
   --jq '.[] | select(.user.login == "coderabbitai[bot]" and .body != "") | "=== " + .commit_id[:8] + (.body | split("Review info")[0] | '"$CLEAN"')'
 # Step 2: the open threads
@@ -71,6 +73,6 @@ gh api graphql --paginate -f url=https://github.com/monosans/proxy-scraper-check
   --jq '.data.resource.reviewThreads.nodes[] | select(.isResolved | not) | "=== \(.path):\(.line)", (.comments.nodes[] | "[\(.databaseId)] \(.author.login): " + (.body | '"$CLEAN"'))'
 # Step 5: reply in a thread, with the number of its first comment
 gh api repos/monosans/proxy-scraper-checker/pulls/$PR/comments/NUMBER/replies -f body='Fixed in 1a2b3c4: ...'
-```
+````
 
 If a command prints an error, run it again. Its empty output doesn't mean there are no findings.

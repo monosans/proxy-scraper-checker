@@ -10,6 +10,9 @@ cargo +beta clippy --all-targets --features tui --
 cargo +beta clippy --all-targets --
 cargo +beta test --features tui --locked
 cargo +beta test --locked
+
+CodeRabbit reviews the pull request a few minutes after you open it. Fix or
+answer each of its findings: AGENTS.md says how.
 -->
 
 ## Summary

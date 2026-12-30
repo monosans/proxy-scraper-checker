@@ -1,6 +1,6 @@
 # proxy-scraper-checker
 
-A Rust program that collects HTTP, SOCKS4 and SOCKS5 proxies from public lists and keeps the ones that work. Every push to `main` is released as `build-N` as soon as it builds, so `main` always has to work.
+A Rust program that collects HTTP, SOCKS4 and SOCKS5 proxies from public lists and keeps the ones that work. `main` is released as `build-N` as soon as it builds, so it always has to work.
 
 ## Commands
 
@@ -57,13 +57,13 @@ CodeRabbit reviews the pull requests here. Every finding needs a fix or an answe
 
 The commands below need Bash and the [GitHub CLI](https://cli.github.com), signed in. If you don't have them, use the GitHub tools you do have, or read `commits/SHA/check-runs?check_name=CodeRabbit`, `pulls/NUMBER/reviews` and `pulls/NUMBER/comments` under `https://api.github.com/repos/monosans/proxy-scraper-checker/`. That works without signing in, up to 60 requests an hour, but doesn't show which threads are resolved. Reviews and comments come 30 to a page: add `?per_page=100` and follow the `Link` header. If you can't post replies, give them to the person you work for to post.
 
-````sh
+```sh
 PR=123
 # Step 1: the state and title of the check on the last commit
 SHA=$(gh pr view $PR -R monosans/proxy-scraper-checker --json headRefOid --jq .headRefOid)
 gh api "repos/monosans/proxy-scraper-checker/commits/$SHA/check-runs?check_name=CodeRabbit" --jq '.check_runs[] | .status + ": " + .output.title'
 # Step 2: the text of each review, with the commit it's about. CLEAN drops most of CodeRabbit's HTML and the blank lines, but not in code
-CLEAN='gsub("(?s)(?<code>```.*?```|~~~.*?~~~|`[^`\\n]+`)|<!--.*?-->|</?(?:a|br|dd|details|dl|img|li|ol|picture|source|strong|sub|summary)\\b[^>]*>"; .code // "") | gsub("(?s)(?<code>```.*?```|~~~.*?~~~)|\\n\\s*\\n"; .code // "\n")'
+CLEAN='gsub("(?s)(?<code>`{4}.*?`{4}|`{3}.*?`{3}|~{3}.*?~{3}|`[^`\\n]+`)|<!--.*?-->|</?(?:a|br|dd|details|dl|img|li|ol|picture|source|strong|sub|summary)\\b[^>]*>"; .code // "") | gsub("(?s)(?<code>`{4}.*?`{4}|`{3}.*?`{3}|~{3}.*?~{3})|\\n\\s*\\n"; .code // "\n")'
 gh api --paginate repos/monosans/proxy-scraper-checker/pulls/$PR/reviews \
   --jq '.[] | select(.user.login == "coderabbitai[bot]" and .body != "") | "=== " + .commit_id[:8] + (.body | split("Review info")[0] | '"$CLEAN"')'
 # Step 2: the open threads
@@ -73,6 +73,6 @@ gh api graphql --paginate -f url=https://github.com/monosans/proxy-scraper-check
   --jq '.data.resource.reviewThreads.nodes[] | select(.isResolved | not) | "=== \(.path):\(.line)", (.comments.nodes[] | "[\(.databaseId)] \(.author.login): " + (.body | '"$CLEAN"'))'
 # Step 5: reply in a thread, with the number of its first comment
 gh api repos/monosans/proxy-scraper-checker/pulls/$PR/comments/NUMBER/replies -f body='Fixed in 1a2b3c4: ...'
-````
+```
 
 If a command prints an error, run it again. Its empty output doesn't mean there are no findings.

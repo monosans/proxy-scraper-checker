@@ -55,7 +55,7 @@ CodeRabbit reviews the pull requests here. Every finding needs a fix or an answe
 5. **Reply in every thread, in English.** Say what you changed and in which commit, or why you leave it as it is. Answer the findings without a thread in one pull request comment that starts with `@coderabbitai`. CodeRabbit resolves the thread or argues back, and a new argument needs a new answer. Leave the resolving to CodeRabbit, and never post `@coderabbitai resolve`: it closes every thread, answered or not.
 6. **Start again from step 1.** The pull request is ready to merge when the review of your last commit is `Finished` with nothing new, every finding is fixed or answered, and CI is green.
 
-The commands below need Bash and the [GitHub CLI](https://cli.github.com), signed in. If you don't have them, use the GitHub tools you do have, or read `commits/SHA/check-runs`, `pulls/NUMBER/reviews` and `pulls/NUMBER/comments` under `https://api.github.com/repos/monosans/proxy-scraper-checker/`. That works without signing in, up to 60 requests an hour, but doesn't show which threads are resolved. If you can't post replies, give them to the person you work for to post.
+The commands below need Bash and the [GitHub CLI](https://cli.github.com), signed in. If you don't have them, use the GitHub tools you do have, or read `commits/SHA/check-runs`, `pulls/NUMBER/reviews` and `pulls/NUMBER/comments` under `https://api.github.com/repos/monosans/proxy-scraper-checker/`. That works without signing in, up to 60 requests an hour, but doesn't show which threads are resolved. Ask for `?per_page=100`, then `&page=2` and so on until a page is empty: the default is 30 items. If you can't post replies, give them to the person you work for to post.
 
 ````sh
 PR=123
@@ -63,7 +63,7 @@ PR=123
 SHA=$(gh pr view $PR -R monosans/proxy-scraper-checker --json headRefOid --jq .headRefOid)
 gh api "repos/monosans/proxy-scraper-checker/commits/$SHA/check-runs?check_name=CodeRabbit" --jq '.check_runs[] | .status + ": " + .output.title'
 # Step 2: the text of each review, with the commit it's about. CLEAN drops CodeRabbit's HTML outside code
-CLEAN='gsub("(?s)(?<code>```.*?```|`[^`\\n]+`)|<!--.*?-->|</?(?:a|br|dd|details|dl|img|li|ol|picture|source|strong|sub|summary)\\b[^>]*>"; .code // "") | gsub("\\n\\s*\\n+"; "\n")'
+CLEAN='gsub("(?s)(?<code>```.*?```|~~~.*?~~~|`[^`\\n]+`)|<!--.*?-->|</?(?:a|br|dd|details|dl|img|li|ol|picture|source|strong|sub|summary)\\b[^>]*>"; .code // "") | gsub("\\n\\s*\\n+"; "\n")'
 gh api --paginate repos/monosans/proxy-scraper-checker/pulls/$PR/reviews \
   --jq '.[] | select(.user.login == "coderabbitai[bot]" and .body != "") | "=== " + .commit_id[:8] + (.body | split("Review info")[0] | '"$CLEAN"')'
 # Step 2: the open threads

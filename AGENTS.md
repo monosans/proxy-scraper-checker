@@ -65,8 +65,9 @@ CLEAN='gsub("(?s)<!--.*?-->|</?(a|br|dd|details|dl|img|li|ol|picture|source|stro
 gh api --paginate repos/monosans/proxy-scraper-checker/pulls/$PR/reviews \
   --jq '.[] | select(.user.login == "coderabbitai[bot]" and .body != "") | "=== " + .commit_id[:8] + (.body | split("Review info")[0] | '"$CLEAN"')'
 # Step 2: the open threads
-gh api graphql -f url=https://github.com/monosans/proxy-scraper-checker/pull/$PR -f query='query($url: URI!) { resource(url: $url) { ... on PullRequest {
-  reviewThreads(last: 100) { nodes { isResolved path line comments(first: 50) { nodes { databaseId author { login } body } } } } } } }' \
+gh api graphql --paginate -f url=https://github.com/monosans/proxy-scraper-checker/pull/$PR -f query='query($url: URI!, $endCursor: String) { resource(url: $url) { ... on PullRequest {
+  reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor }
+    nodes { isResolved path line comments(first: 100) { nodes { databaseId author { login } body } } } } } } }' \
   --jq '.data.resource.reviewThreads.nodes[] | select(.isResolved | not) | "=== \(.path):\(.line)", (.comments.nodes[] | "[\(.databaseId)] \(.author.login): " + (.body | '"$CLEAN"'))'
 # Step 5: reply in a thread, with the number of its first comment
 gh api repos/monosans/proxy-scraper-checker/pulls/$PR/comments/NUMBER/replies -f body='Fixed in 1a2b3c4: ...'

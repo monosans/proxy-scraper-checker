@@ -13,10 +13,13 @@ debug = false
 
 # Only for mode = "server".
 [server]
-# Who can connect. 127.0.0.1 = only this computer. 0.0.0.0 = everyone who can reach it.
-# There is no password, so never open it to the internet. In Docker, change the ports
-# and who can connect in compose.yaml instead.
+# Who can connect. 127.0.0.1 = only this computer. 0.0.0.0 = everyone who can reach it,
+# so set a password as well. In Docker, change this and the ports in compose.yaml.
 host = "127.0.0.1"
+
+# Needed to use the proxy and the API. Empty = no password. The username says which proxy
+# you want, or `any`: http://any:password@127.0.0.1:8080
+password = ""
 
 # The API.
 api_port = 8000
@@ -24,9 +27,10 @@ api_port = 8000
 # The rotating proxy. Every connection goes out through another working proxy.
 proxy_port = 8080
 
-# Only use proxies from these countries, e.g. ["US", "GB"]. Empty = any country. Needs
-# include_geolocation (see below). A program can also choose for itself, in the username:
-# http://country-us,gb@127.0.0.1:8080
+# Countries the rotating proxy uses when a program doesn't ask for any, e.g. ["US", "GB"].
+# Empty = all. Programs ask in the username: http://country-us,gb@127.0.0.1:8080. This is
+# for those that only let you enter an address and a port, like Windows and Firefox.
+# Needs include_geolocation (see below).
 proxy_countries = []
 
 [output]

@@ -442,10 +442,7 @@ By default the program finds working proxies, saves them to files and exits. In 
 
    After the first start, give it a minute to find proxies. Later starts begin with the saved ones.
 
-> [!WARNING]
-> There is no password. Only your computer can connect until you change `host` in `config.toml` or the ports in `compose.yaml`. Never open the server to the internet: strangers would use it.
-
-The `[server]` section of `config.toml` has the ports and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
+The `[server]` section of `config.toml` has the ports, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
 
 ### Rotating proxy
 
@@ -462,7 +459,7 @@ print(requests.get("https://ipv4.icanhazip.com", proxies={"http": proxy, "https"
 - If a proxy fails or is slow to answer, the next one takes over by itself.
 - `https://` sites stay encrypted all the way, so a proxy can't read or change them. With `http://` sites it can: never send passwords there.
 
-To choose the proxies, put what you want into the username, joined with `-`. The password can be anything.
+To choose the proxies, put what you want into the username, joined with `-`.
 
 | Part            | Meaning                                                            |
 | --------------- | ------------------------------------------------------------------ |
@@ -499,6 +496,22 @@ The first four take `country`, `protocol` and `max_latency`, for example `/proxi
 - The sources are read again every hour, or sooner when half of the proxies are gone.
 - The fastest and most reliable half of the proxies takes turns.
 - SOCKS4 proxies that can't look up site names are left out, as your programs would have to do it for them.
+
+### Open it to other computers
+
+By default only your computer can connect.
+
+1. Set `password` in `config.toml`. Without one, strangers will find the server and use it.
+2. Set `host = "0.0.0.0"` in `config.toml`. In Docker, remove `127.0.0.1:` from the ports in `compose.yaml` instead.
+3. Connect with the password. The username is `any`, or [what you want from the proxy](#rotating-proxy):
+
+   ```bash
+   curl -x http://any:password@192.168.1.10:8080 https://ipv4.icanhazip.com
+   curl -u any:password http://192.168.1.10:8000/proxy
+   ```
+
+> [!WARNING]
+> The password itself travels unencrypted, as with any HTTP or SOCKS5 proxy. Over the internet, connect through a VPN such as Tailscale or WireGuard, or through an SSH tunnel.
 
 ## Verifying downloads
 

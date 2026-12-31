@@ -7,8 +7,9 @@ use compact_str::CompactString;
 
 use crate::proxy::ProxyType;
 
-const USERNAME_HELP: &str = "It can be made of country-us,gb protocol-socks5 max_latency-2 and \
-                             session-anyname, joined with '-'";
+const ANYTHING: &str = "any";
+const USERNAME_HELP: &str = "It can be any, or made of country-us,gb protocol-socks5 \
+                             max_latency-2 and session-anyname, joined with '-'";
 
 /// An ISO 3166-1 alpha-2 code in upper case.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,13 +77,14 @@ pub struct Wish {
 
 impl Wish {
     /// `country-us,gb-protocol-socks5-max_latency-2-session-anna`, any part of
-    /// it, or nothing.
+    /// it, or nothing. Some programs don't send a password without a username,
+    /// so there is a word for nothing too.
     pub fn parse(username: &str, default_countries: &[Country]) -> crate::Result<Self> {
         let mut wish = Self {
             filter: Filter { countries: default_countries.to_vec(), ..Filter::default() },
             session: None,
         };
-        let mut parts = username.split('-');
+        let mut parts = if username == ANYTHING { "" } else { username }.split('-');
         while let Some(name) = parts.next().filter(|name| !name.is_empty()) {
             let value = parts.next().filter(|value| !value.is_empty()).ok_or_eyre(format!(
                 "'{name}' has no value in the proxy username. {USERNAME_HELP}"
@@ -167,6 +169,7 @@ mod tests {
     fn the_countries_of_the_config_are_only_a_default() {
         let default = [country("DE")];
         assert_eq!(Wish::parse("", &default).unwrap().filter.countries, default);
+        assert_eq!(Wish::parse("any", &default).unwrap().filter.countries, default);
         assert_eq!(Wish::parse("session-a", &default).unwrap().filter.countries, default);
         let wish = Wish::parse("country-fr", &default).unwrap();
         assert_eq!(wish.filter.countries, [country("FR")]);

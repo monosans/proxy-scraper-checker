@@ -19,7 +19,7 @@ use crate::{
     http, ipdb, output,
     proxy::Proxy,
     scraper::parse_saved,
-    utils::{grouped, plural, pretty_error},
+    utils::{grouped, is_container, plural, pretty_error},
 };
 
 // How old the pool may get before the sources are gone through again.
@@ -56,6 +56,7 @@ impl LastUpdate {
 
 pub struct Server {
     pub config: Arc<Config>,
+    pub settings: ServerConfig,
     pub pool: Pool,
     pub last_update: parking_lot::Mutex<Option<LastUpdate>>,
 }
@@ -145,10 +146,7 @@ impl Server {
         self.open_geo_db().await;
 
         let mut proxies = collected?;
-        proxies.retain(|proxy| {
-            !self.pool.contains(proxy)
-                && !self.config.server.as_ref().is_some_and(|server| is_ours(proxy, server))
-        });
+        proxies.retain(|proxy| !self.pool.contains(proxy) && !is_ours(proxy, &self.settings));
         self.check(proxies, token).await?;
         self.save().await
     }
@@ -251,11 +249,11 @@ async fn listen(host: IpAddr, port: u16, option: &str) -> crate::Result<TcpListe
 }
 
 pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result<()> {
-    let server_config = config.server.as_ref().ok_or_eyre("not in server mode")?;
-    let host = server_config.host;
+    let settings = config.server.clone().ok_or_eyre("not in server mode")?;
+    let host = settings.host;
     let (api, gateway) = tokio::try_join!(
-        listen(host, server_config.api_port, "server.api_port"),
-        listen(host, server_config.proxy_port, "server.proxy_port"),
+        listen(host, settings.api_port, "server.api_port"),
+        listen(host, settings.proxy_port, "server.proxy_port"),
     )?;
     // What a person can open, even if it listens everywhere.
     let shown = |listener: &TcpListener| -> crate::Result<SocketAddr> {
@@ -268,8 +266,17 @@ pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result
     tracing::info!("API: http://{}/docs", shown(&api)?);
     tracing::info!("Rotating proxy: http://{0} or socks5://{0}", shown(&gateway)?);
 
+    // In a container, who can connect is up to the ports it's given.
+    if settings.password.is_empty() && !host.is_loopback() && !is_container().await {
+        tracing::warn!(
+            "There is no password, so everyone who can reach this computer can use the proxies. \
+             Set 'server.password' in config"
+        );
+    }
+
     let server = Arc::new(Server {
         config,
+        settings,
         pool: Pool::default(),
         last_update: parking_lot::Mutex::default(),
     });
@@ -324,6 +331,7 @@ pub mod tests {
         })
         .await;
         Arc::new(Server {
+            settings: config.server.clone().unwrap(),
             config: Arc::new(config),
             pool: Pool::default(),
             last_update: parking_lot::Mutex::default(),

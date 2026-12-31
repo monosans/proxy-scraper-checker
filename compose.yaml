@@ -21,8 +21,8 @@ services:
       PROXY_SCRAPER_CHECKER_MODE: server
       PROXY_SCRAPER_CHECKER_HOST: 0.0.0.0
     ports:
-      # Only this computer can connect. There is no password, so think twice before
-      # removing 127.0.0.1: without it everyone who can reach this computer can.
+      # Only this computer can connect. Without 127.0.0.1 everyone who can reach it can,
+      # so set a password in config.toml before removing it.
       # To use another port here, change the first number.
       - "127.0.0.1:8000:8000" # API
       - "127.0.0.1:8080:8080" # Rotating proxy

@@ -8,7 +8,7 @@
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use color_eyre::eyre::{OptionExt as _, WrapErr as _, eyre};
+use color_eyre::eyre::{WrapErr as _, eyre};
 use compact_str::{CompactString, format_compact};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
@@ -40,6 +40,7 @@ use tower_service::Service as _;
 
 use super::{
     app::Server,
+    auth::{CHALLENGE, Credentials},
     filter::Wish,
     pool::PooledProxy,
     socks5::{self, Reply},
@@ -138,13 +139,19 @@ impl Gateway {
 
     async fn handle_socks5(self: Arc<Self>, mut client: TcpStream) -> crate::Result<()> {
         let (destination, wish) = timeout(CLIENT_TIMEOUT, async {
-            let username = socks5::read_username(&mut client).await?;
-            let wish = self.parse_wish(username.as_deref().unwrap_or_default());
-            if let Err(e) = &wish {
-                tracing::warn!("{}", pretty_error(e));
-            }
-            if username.is_some() {
-                socks5::answer_username(&mut client, wish.is_ok()).await?;
+            let has_password = !self.server.settings.password.is_empty();
+            let sent = socks5::read_credentials(&mut client, has_password).await?;
+            let has_sent = sent.is_some();
+            let credentials = sent.unwrap_or_default();
+            let wish = if credentials.open(&self.server.settings) {
+                self.parse_wish(&credentials.username).inspect_err(|e| {
+                    tracing::warn!("{}", pretty_error(e));
+                })
+            } else {
+                Err(eyre!("wrong password"))
+            };
+            if has_sent {
+                socks5::answer_credentials(&mut client, wish.is_ok()).await?;
             }
             let wish = wish?;
             crate::Result::Ok((socks5::read_destination(&mut client).await?, wish))
@@ -183,7 +190,19 @@ impl Gateway {
                  your browser or program.",
             );
         }
-        let wish = match username(request.headers()).and_then(|name| self.parse_wish(&name)) {
+        let wish = match Credentials::from_headers(request.headers(), &PROXY_AUTHORIZATION) {
+            Ok(credentials) if !credentials.open(&self.server.settings) => {
+                let mut response = error_response(
+                    StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                    "This proxy needs a password",
+                );
+                response.headers_mut().insert(PROXY_AUTHENTICATE, CHALLENGE);
+                return response;
+            }
+            Ok(credentials) => self.parse_wish(&credentials.username),
+            Err(e) => Err(e),
+        };
+        let wish = match wish {
             Ok(wish) => wish,
             Err(e) => {
                 tracing::warn!("{}", pretty_error(&e));
@@ -226,13 +245,7 @@ impl Gateway {
     }
 
     fn parse_wish(&self, username: &str) -> crate::Result<Wish> {
-        let default_countries = self
-            .server
-            .config
-            .server
-            .as_ref()
-            .map_or_else(Default::default, |server| server.proxy_countries.as_slice());
-        Wish::parse(username, default_countries)
+        Wish::parse(username, &self.server.settings.proxy_countries)
     }
 
     async fn wait_for_proxies(&self, wish: &Wish) -> crate::Result<()> {
@@ -567,21 +580,6 @@ fn is_client_hello(words: &[u8]) -> Option<bool> {
     (message.len() >= record_bytes).then_some(true)
 }
 
-fn username(headers: &HeaderMap) -> crate::Result<String> {
-    let Some(header) = headers.get(PROXY_AUTHORIZATION) else {
-        return Ok(String::new());
-    };
-    let decoded = header
-        .to_str()
-        .ok()
-        .and_then(|header| header.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
-        .and_then(|(_, credentials)| BASE64_STANDARD.decode(credentials.trim()).ok())
-        .and_then(|credentials| String::from_utf8(credentials).ok())
-        .ok_or_eyre("Proxy-Authorization is not valid Basic authentication")?;
-    Ok(decoded.split_once(':').map_or(decoded.as_str(), |(username, _)| username).to_owned())
-}
-
 fn basic_auth(username: &str, password: &str) -> crate::Result<HeaderValue> {
     let credentials = BASE64_STANDARD.encode(format_compact!("{username}:{password}"));
     Ok(HeaderValue::try_from(format!("Basic {credentials}"))?)
@@ -766,8 +764,12 @@ mod tests {
     }
 
     fn with_username(username: &str) -> String {
+        with_credentials(&format!("{username}:whatever"))
+    }
+
+    fn with_credentials(credentials: &str) -> String {
         use base64::Engine as _;
-        let credentials = base64::prelude::BASE64_STANDARD.encode(format!("{username}:whatever"));
+        let credentials = base64::prelude::BASE64_STANDARD.encode(credentials);
         format!("Proxy-Authorization: Basic {credentials}\r\n")
     }
 
@@ -982,6 +984,42 @@ mod tests {
         let mut refused = [0; 4];
         client.read_exact(&mut refused).await.unwrap();
         assert_eq!(refused, [5, 2, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_password_keeps_strangers_out() {
+        let (address, requests) = serve_replies(vec![page("hello")]).await;
+        let mut server = server_with(vec![http_proxy(address)]).await;
+        Arc::get_mut(&mut server).unwrap().settings.password = "secret".into();
+        let gateway = gateway(&server).await;
+
+        for headers in ["", &with_username("any")] {
+            let answer = get(gateway, headers).await;
+            assert!(answer.starts_with("HTTP/1.1 407 "), "{answer}");
+            assert!(answer.to_lowercase().contains("proxy-authenticate: basic "), "{answer}");
+        }
+        let connect = "CONNECT site.test:443 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let answer = exchange(gateway, connect).await;
+        assert!(answer.starts_with("HTTP/1.1 407 "), "{answer}");
+        for (sent, refusal) in [
+            (b"\x05\x01\x00".as_slice(), [5, 0xFF].as_slice()),
+            (b"\x05\x01\x02\x01\x03any\x05wrong", &[5, 2, 1, 1]),
+        ] {
+            let mut client = TcpStream::connect(gateway).await.unwrap();
+            client.write_all(sent).await.unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, refusal);
+        }
+        assert_eq!(requests.lock().len(), 0);
+
+        let mut client = TcpStream::connect(gateway).await.unwrap();
+        client.write_all(b"\x05\x01\x02\x01\x03any\x06secret").await.unwrap();
+        let mut accepted = [0; 4];
+        client.read_exact(&mut accepted).await.unwrap();
+        assert_eq!(accepted, [5, 2, 1, 0]);
+        let answer = get(gateway, &with_credentials("any:secret")).await;
+        assert!(answer.ends_with("hello"), "{answer}");
     }
 
     #[test]

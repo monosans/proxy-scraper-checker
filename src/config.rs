@@ -62,11 +62,13 @@ pub struct OutputConfig {
     pub json: JsonOutputConfig,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub host: IpAddr,
+    /// Empty if there is none.
+    pub password: compact_str::CompactString,
     pub api_port: u16,
     pub proxy_port: u16,
     #[serde(deserialize_with = "raw_config::deserialize_countries")]
@@ -77,6 +79,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            password: compact_str::CompactString::const_new(""),
             api_port: 8000,
             proxy_port: 8080,
             proxy_countries: Vec::new(),
@@ -171,6 +174,11 @@ impl Config {
             return Err(eyre!(
                 "'server.proxy_countries' needs 'output.json.include_geolocation' in config"
             ));
+        }
+
+        // SOCKS5 has one byte for the length.
+        if server.as_ref().is_some_and(|server| server.password.len() > u8::MAX.into()) {
+            return Err(eyre!("'server.password' in config is longer than 255 bytes"));
         }
 
         // Every check builds its own client, so this would fail each of them,
@@ -331,6 +339,15 @@ pub mod tests {
         raw_config.output.json.include_geolocation = false;
         let error = Config::from_raw_config(raw_config).await.err().unwrap();
         assert!(error.to_string().contains("'output.json.include_geolocation'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_password_no_socks5_client_could_send_is_refused() {
+        let mut raw_config: RawConfig = toml::from_str(include_str!("../config.toml")).unwrap();
+        raw_config.mode = Mode::Server;
+        raw_config.server.password = "x".repeat(256).into();
+        let error = Config::from_raw_config(raw_config).await.err().unwrap();
+        assert!(error.to_string().contains("'server.password'"), "{error}");
     }
 
     #[tokio::test]

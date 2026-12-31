@@ -1735,6 +1735,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "subtle",
  "tikv-jemallocator",
  "tokio",
  "tokio-util",

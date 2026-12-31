@@ -4,12 +4,13 @@ use std::{net::Ipv4Addr, sync::Arc};
 
 use axum::{
     Json,
-    extract::{FromRequestParts, Query, State},
+    extract::{FromRequestParts, Query, Request, State},
     http::{
         HeaderValue, StatusCode,
-        header::{CACHE_CONTROL, RETRY_AFTER},
+        header::{AUTHORIZATION, CACHE_CONTROL, RETRY_AFTER, WWW_AUTHENTICATE},
         request::Parts,
     },
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -20,6 +21,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
     app::Server,
+    auth::{CHALLENGE, Credentials},
     filter::{Filter, parse_countries, parse_max_latency},
     pool::PooledProxy,
 };
@@ -110,6 +112,9 @@ pub enum ApiError {
     /// A parameter is wrong.
     #[response(status = 400)]
     BadRequest(ErrorBody),
+    /// The server has a password, and it's missing or wrong.
+    #[response(status = 401)]
+    Unauthorized(ErrorBody),
     /// No working proxy matches.
     #[response(status = 404)]
     NoMatch(ErrorBody),
@@ -137,6 +142,10 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             Self::BadRequest(body) => (StatusCode::BAD_REQUEST, Json(body)).into_response(),
+            Self::Unauthorized(body) => {
+                (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, CHALLENGE)], Json(body))
+                    .into_response()
+            }
             Self::NoMatch(body) => (StatusCode::NOT_FOUND, Json(body)).into_response(),
             Self::NotReady(body) => {
                 (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "10")], Json(body)).into_response()
@@ -305,7 +314,24 @@ async fn get_status(State(server): State<Arc<Server>>) -> Json<StatusBody> {
     })
 }
 
+// Browsers ask for the password and then send it along, so the docs need no
+// button for it.
+async fn ask_for_password(
+    State(server): State<Arc<Server>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let credentials = Credentials::from_headers(request.headers(), &AUTHORIZATION)
+        .map_err(|e| ApiError::bad_request(&e))?;
+    if credentials.open(&server.settings) {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::Unauthorized(ErrorBody { error: "this server needs a password".into() }))
+    }
+}
+
 fn router(server: Arc<Server>) -> axum::Router {
+    let ask_for_password = middleware::from_fn_with_state(Arc::clone(&server), ask_for_password);
     let (router, docs) = OpenApiRouter::with_openapi(Docs::openapi())
         .routes(routes!(get_proxy))
         .routes(routes!(get_proxies))
@@ -315,7 +341,7 @@ fn router(server: Arc<Server>) -> axum::Router {
         .with_state(server)
         .split_for_parts();
     router
-        .layer(axum::middleware::map_response(async |mut response: Response| {
+        .layer(middleware::map_response(async |mut response: Response| {
             response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }))
@@ -325,6 +351,7 @@ fn router(server: Arc<Server>) -> axum::Router {
                 .config(utoipa_swagger_ui::Config::default().try_it_out_enabled(true)),
         )
         .route("/", get(async || Redirect::to("/docs/")))
+        .layer(ask_for_password)
 }
 
 pub async fn serve(listener: TcpListener, server: Arc<Server>) -> crate::Result<()> {
@@ -338,7 +365,10 @@ mod tests {
 
     use axum::{
         body::{Body, to_bytes},
-        http::{Request, Response, StatusCode, header::RETRY_AFTER},
+        http::{
+            Request, Response, StatusCode,
+            header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE},
+        },
     };
     use compact_str::CompactString;
     use serde_json::{Value, json};
@@ -457,6 +487,23 @@ mod tests {
             let error = body.pointer("/error").unwrap().as_str().unwrap();
             assert!(error.contains(named), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_password_covers_everything() {
+        let mut server = server_with(proxies()).await;
+        Arc::get_mut(&mut server).unwrap().settings.password = "secret".into();
+        for path in ["/", "/docs/", "/openapi.json", "/proxy", "/proxies.txt", "/status"] {
+            let response = respond(&server, path).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert!(response.headers().contains_key(WWW_AUTHENTICATE), "{path}");
+        }
+
+        // any:secret
+        let request = Request::get("/proxy").header(AUTHORIZATION, "Basic YW55OnNlY3JldA==");
+        let request = request.body(Body::empty()).unwrap();
+        let response = router(Arc::clone(&server)).call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

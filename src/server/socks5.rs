@@ -9,6 +9,8 @@ use compact_str::{CompactString, format_compact};
 use http::Uri;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use super::auth::Credentials;
+
 pub const VERSION: u8 = 5;
 
 const NO_AUTH: u8 = 0;
@@ -43,9 +45,9 @@ where
     Ok(bytes)
 }
 
-/// Reads the username, if the client has one, which then has to be answered.
-/// The password can be anything.
-pub async fn read_username<S>(stream: &mut S) -> io::Result<Option<String>>
+/// Reads the username and the password, if the client has them, which then have
+/// to be answered.
+pub async fn read_credentials<S>(stream: &mut S, required: bool) -> io::Result<Option<Credentials>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -59,9 +61,12 @@ where
             return Err(invalid("unknown version of the username request"));
         }
         let username = read_with_length(stream).await?;
-        drop(read_with_length(stream).await?);
-        String::from_utf8(username).map(Some).map_err(invalid)
-    } else if methods.contains(&NO_AUTH) {
+        let password = read_with_length(stream).await?;
+        Ok(Some(Credentials {
+            username: String::from_utf8(username).map_err(invalid)?,
+            password: String::from_utf8(password).map_err(invalid)?,
+        }))
+    } else if methods.contains(&NO_AUTH) && !required {
         stream.write_all(&[VERSION, NO_AUTH]).await?;
         Ok(None)
     } else {
@@ -70,7 +75,7 @@ where
     }
 }
 
-pub async fn answer_username<S>(stream: &mut S, accepted: bool) -> io::Result<()>
+pub async fn answer_credentials<S>(stream: &mut S, accepted: bool) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
@@ -130,7 +135,7 @@ mod tests {
     use http::Uri;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 
-    use super::{answer_username, read_destination, read_username};
+    use super::{answer_credentials, read_credentials, read_destination};
 
     // What the server makes of these bytes, and what it answers.
     async fn exchange<T>(
@@ -152,29 +157,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_username_is_optional() {
-        let (username, answer) =
-            exchange(&[5, 1, 0], async |stream| read_username(stream).await).await;
-        assert_eq!(username.unwrap(), None);
+    async fn credentials_are_optional() {
+        let (credentials, answer) =
+            exchange(&[5, 1, 0], async |stream| read_credentials(stream, false).await).await;
+        assert!(credentials.unwrap().is_none());
         assert_eq!(answer, [5, 0]);
 
-        let (username, answer) =
+        let (credentials, answer) =
             exchange(b"\x05\x02\x00\x02\x01\x0acountry-us\x01x", async |stream| {
-                let username = read_username(stream).await?;
-                answer_username(stream, true).await?;
-                Ok(username)
+                let credentials = read_credentials(stream, false).await?;
+                answer_credentials(stream, true).await?;
+                Ok(credentials)
             })
             .await;
-        assert_eq!(username.unwrap().unwrap(), "country-us");
+        let credentials = credentials.unwrap().unwrap();
+        assert_eq!(credentials.username, "country-us");
+        assert_eq!(credentials.password, "x");
         assert_eq!(answer, [5, 2, 1, 0]);
     }
 
     #[tokio::test]
     async fn an_unknown_way_to_authenticate_is_refused() {
-        let (username, answer) =
-            exchange(&[5, 1, 1], async |stream| read_username(stream).await).await;
-        drop(username.unwrap_err());
-        assert_eq!(answer, [5, 0xFF]);
+        // The last one has no password where one is needed.
+        for (methods, required) in [(&[5, 1, 1], false), (&[5, 1, 0], true)] {
+            let (credentials, answer) =
+                exchange(methods, async |stream| read_credentials(stream, required).await).await;
+            assert!(credentials.is_err());
+            assert_eq!(answer, [5, 0xFF]);
+        }
     }
 
     #[tokio::test]

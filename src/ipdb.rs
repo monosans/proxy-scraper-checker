@@ -1,4 +1,4 @@
-use std::{io, net::IpAddr, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, time::Duration};
 
 use color_eyre::eyre::{OptionExt as _, WrapErr as _, eyre};
 use tokio::io::AsyncWriteExt as _;
@@ -14,20 +14,6 @@ const CACHE_DIRECTORY_NAME: &str = "proxy_scraper_checker";
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type IpDb = maxminddb::Reader<maxminddb::Mmap>;
-
-// A bad record costs one proxy its ASN or geolocation, not the rest theirs.
-pub fn lookup<'a, T>(db: &'a IpDb, addr: IpAddr) -> Option<T>
-where
-    T: serde::Deserialize<'a>,
-{
-    match db.lookup(addr).and_then(|entry| entry.decode()) {
-        Ok(record) => record,
-        Err(e) => {
-            tracing::warn!("failed to look up {addr} in IP database: {e}");
-            None
-        }
-    }
-}
 
 async fn get_cache_path() -> crate::Result<PathBuf> {
     static CACHE: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();

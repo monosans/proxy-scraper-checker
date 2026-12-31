@@ -17,7 +17,7 @@ use tokio::{sync::Notify, time::Instant};
 use super::filter::{Country, Filter};
 use crate::{
     HashMap,
-    ipdb::{IpDb, lookup},
+    ipdb::IpDb,
     output::ProxyRecord,
     proxy::{CheckedProxy, PerProxyType, Proxy},
 };
@@ -131,9 +131,8 @@ impl State {
     }
 
     fn country_of(&self, exit_ip: Option<Ipv4Addr>) -> Option<Country> {
-        let record: maxminddb::geoip2::Country<'_> =
-            lookup(self.geo_db.as_ref()?, IpAddr::V4(exit_ip?))?;
-        record.country.iso_code?.parse().ok()
+        let entry = self.geo_db.as_ref()?.lookup(IpAddr::V4(exit_ip?)).ok()?;
+        entry.decode_path::<&str>(&maxminddb::path!["country", "iso_code"]).ok()??.parse().ok()
     }
 }
 

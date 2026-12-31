@@ -43,6 +43,7 @@ cell_id="$2"
     $2 == cell {
       n++
       wall[n] = $13; cpu[n] = $14 + $15; rss[n] = $16; extra[n] = $17
+      settled[n] = $28
       pf_major = $19; pf_minor = $20; pf_kind = $21
       checked = $23; out_n = $24; sha = $25; thp = $26
       cores = $7; tc = $8; extra_kind = $18; pg = $27
@@ -50,6 +51,7 @@ cell_id="$2"
     END {
       if (!n) { print "no measured repetitions"; exit }
       stat(wall, n, w); stat(cpu, n, c); stat(rss, n, r); stat(extra, n, e)
+      stat(settled, n, l)
       printf "reps: %d &nbsp;&nbsp; cores: %s &nbsp;&nbsp; rustc: %s", n, cores, tc
       printf " &nbsp;&nbsp; THP: %s &nbsp;&nbsp; page: %s KB", thp, pg
       printf " &nbsp;&nbsp; exe: %s\n\n", sha
@@ -60,6 +62,8 @@ cell_id="$2"
       printf "| peak RSS KB | %d | %d |\n", r[1], r[2]
       if (extra_kind != "none")
         printf "| peak %s KB | %d | %d |\n", extra_kind, e[1], e[2]
+      if (l[1] > 0)
+        printf "| settled RSS KB | %d | %d |\n", l[1], l[2]
       printf "| major PF (%s) | %s | |\n", pf_kind, pf_major
       printf "| minor PF (%s) | %s | |\n", pf_kind, pf_minor
       printf "\nwork done: checked=%s written=%s\n", checked, out_n

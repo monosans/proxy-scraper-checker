@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Loopback stand-ins for a real run's network, for the `live` workload.
+"""Loopback stand-ins for a real run's network, for the `live` and
+`server` workloads.
 
 A real run fetches its proxy lists over HTTPS, finds most proxies dead or
 broken, and checks the rest all the way: through the proxy to check_url, a

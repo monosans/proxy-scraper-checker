@@ -11,7 +11,8 @@
 #                      between-job noise for that allocator. The suffix is
 #                      recorded but never reaches the feature list.
 #   TOKIO_MULTI_THREAD true | false
-#   WORKLOADS          space-separated subset of "check scrape tls live"
+#   WORKLOADS          space-separated subset of "check scrape tls live
+#                      server"
 #   ALLOC_ENVS         ';'-separated run-time tuning variants, each
 #                      "name:VAR=VAL[ VAR=VAL...]" or just "default"
 #   PLATFORM_LABEL     matrix label, recorded verbatim
@@ -155,7 +156,7 @@ esac
 
 results=bench-results.tsv
 if [ ! -f "$results" ]; then
-  printf 'run_id\tcell_id\trep\tplatform\tlibc\tarch\tcores\ttoolchain\tallocator\talloc_env\tmt\tworkload\twall_ms\tcpu_user_ms\tcpu_sys_ms\tpeak_rss_kb\tpeak_extra_kb\tpeak_extra_kind\tmajor_pf\tminor_pf\tpf_kind\texit_code\tproxies_checked\tproxies_out\texe_sha\tthp\tpage_kb\n' > "$results"
+  printf 'run_id\tcell_id\trep\tplatform\tlibc\tarch\tcores\ttoolchain\tallocator\talloc_env\tmt\tworkload\twall_ms\tcpu_user_ms\tcpu_sys_ms\tpeak_rss_kb\tpeak_extra_kb\tpeak_extra_kind\tmajor_pf\tminor_pf\tpf_kind\texit_code\tproxies_checked\tproxies_out\texe_sha\tthp\tpage_kb\tsettled_rss_kb\n' > "$results"
 fi
 
 # is_container() forces ./out regardless of output.path, so probe both.
@@ -234,10 +235,10 @@ tls_server_start() {
 }
 
 # --- live workload support -------------------------------------------------
-# bench/live_server.py on the port of check_url in bench/config.live.toml: the
-# proxy list, working, broken and dead proxies, and the site the working ones
-# reach over verified TLS. All 300 working proxies pass in every run, so a rep
-# that writes fewer measured something else.
+# bench/live_server.py on the port of check_url in bench/config.live.toml, for
+# the server workload too: the proxy list, working, broken and dead proxies, and
+# the site the working ones reach over verified TLS. All 300 working proxies pass
+# in every run, so a rep that writes fewer measured something else.
 LIVE_PORT=18444
 LIVE_WORKING=300
 live_pid=""
@@ -293,14 +294,16 @@ export PROXY_SCRAPER_CHECKER_CONFIG="bench/config.${WORKLOAD}.toml"
 if [ "$WORKLOAD" = "tls" ] && ! tls_server_start; then
   continue
 fi
-if [ "$WORKLOAD" = "live" ] && ! live_server_start; then
-  continue
-fi
-# config.live.toml writes to ./out, like a container does with every config.
 wl_out_dir="$out_dir"
-if [ "$WORKLOAD" = "live" ]; then
-  wl_out_dir=out
-fi
+case "$WORKLOAD" in
+  live | server)
+    if ! live_server_start; then
+      continue
+    fi
+    # Their configs write to ./out, like a container does with every config.
+    wl_out_dir=out
+    ;;
+esac
 
 # Repetitions outside, tuning variants inside. Running all six reps of one
 # variant before starting the next makes every variant comparison a
@@ -338,16 +341,25 @@ fi
   # it, or proxies_out would count the files of an earlier workload.
   rm -rf "$wl_out_dir/proxies" "$wl_out_dir/proxies.json" "$wl_out_dir/proxies_pretty.json"
 
+  # The server needs clients, and somebody to stop it.
+  clients=()
+  settled=bench-settled.txt
+  echo 0 > "$settled"
+  if [ "$WORKLOAD" = "server" ]; then
+    clients=(python3 bench/server_load.py --settled "$settled")
+  fi
+
   set +e
+  # An empty array is an unbound variable to the bash of macOS.
   # ALLOC_ENV is deliberately word-split: it carries zero or more VAR=VAL pairs.
   # shellcheck disable=SC2086
   if [ "$uname_s" = "Linux" ]; then
-    env $alloc_env_vars /usr/bin/time \
+    ${clients[@]+"${clients[@]}"} env $alloc_env_vars /usr/bin/time \
       -f '%e\t%U\t%S\t%M\t%R\t%F\t%x' -o "$timing" \
       -- "$exe" >"$log" 2>&1
   else
     # shellcheck disable=SC2086
-    env $alloc_env_vars /usr/bin/time -l -- "$exe" >"$log" 2>"$timing"
+    ${clients[@]+"${clients[@]}"} env $alloc_env_vars /usr/bin/time -l -- "$exe" >"$log" 2>"$timing"
   fi
   rc=$?
   set -e
@@ -454,7 +466,8 @@ fi
     tail -n 40 "$log" "$timing" >&2
     exit 1
   fi
-  if [ "$WORKLOAD" = "live" ] && [ "$proxies_out" -ne "$LIVE_WORKING" ]; then
+  if { [ "$WORKLOAD" = "live" ] || [ "$WORKLOAD" = "server" ]; } &&
+     [ "$proxies_out" -ne "$LIVE_WORKING" ]; then
     echo "rep $i found $proxies_out working proxies, not $LIVE_WORKING" >&2
     tail -n 40 "$log" "$timing" bench-live-server.log >&2
     exit 1
@@ -464,13 +477,13 @@ fi
     continue
   fi
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$RUN_ID" "$cell_id" "$(( i - WARMUPS ))" "$PLATFORM_LABEL" "$libc" \
     "$arch" "$cores" "$toolchain" "$ALLOCATOR" "$alloc_env_name" \
     "$TOKIO_MULTI_THREAD" "$WORKLOAD" "$wall_ms" "$user_ms" "$sys_ms" \
     "$peak_rss_kb" "$peak_extra_kb" "$peak_extra_kind" "$major" "$minor" \
     "$pf_kind" "$exit_code" "$proxies_checked" "$proxies_out" "$exe_sha" \
-    "$thp" "$page_kb" >> "$results"
+    "$thp" "$page_kb" "$(cat "$settled")" >> "$results"
 
 old_ifs="$IFS"; IFS=';'
 done
@@ -498,9 +511,7 @@ if [ "$WORKLOAD" = "tls" ]; then
   fi
   tls_server_stop
 fi
-if [ "$WORKLOAD" = "live" ]; then
-  live_server_stop
-fi
+live_server_stop
 done
 
 # The summary is cosmetic; bench-results.tsv is the artifact that matters and

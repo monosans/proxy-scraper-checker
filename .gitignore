@@ -229,8 +229,11 @@ bench-results.tsv
 bench-all.tsv
 bench-*.log
 bench-time-*.txt
+bench-settled.txt
 # The tls workload generates a throwaway self-signed cert and key at run time.
 # Ignored so a local run cannot leave a private key sitting in the worktree.
+# The same goes for the certificates of the live and server workloads.
+bench-live/
 bench-tls-*.pem
 bench-tls-*.txt
 bench-tls-*.err

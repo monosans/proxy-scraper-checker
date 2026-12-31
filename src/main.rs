@@ -419,11 +419,16 @@ fn watch_signals(
 
     #[cfg(windows)]
     {
-        use tokio::signal::windows::{ctrl_c, ctrl_close};
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         stop_on_signal(
             "Ctrl-C",
             ctrl_c().map(async move |mut signal| signal.recv().await.map(move |()| signal)),
+            stop.clone(),
+        );
+        stop_on_signal(
+            "Ctrl-Break",
+            ctrl_break().map(async move |mut signal| signal.recv().await.map(move |()| signal)),
             stop.clone(),
         );
         stop_on_signal(

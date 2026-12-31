@@ -1,6 +1,9 @@
 //! The HTTP API and its Swagger page.
 
-use std::{net::Ipv4Addr, sync::Arc};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -323,10 +326,12 @@ async fn get_status(State(server): State<Arc<Server>>) -> Json<StatusBody> {
 /// Whether anybody could own this name, unlike an IP address, `localhost` or
 /// what computers and containers are called in their own network.
 fn is_public_name(host: &str) -> bool {
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        return false;
+    }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host.rsplit_once('.').is_some_and(|(_, last)| {
-        !matches!(last, "internal" | "local" | "localhost") && host.parse::<Ipv4Addr>().is_err()
-    })
+    host.rsplit_once('.')
+        .is_some_and(|(_, last)| !matches!(last, "internal" | "local" | "localhost"))
 }
 
 // Browsers ask for the password and then send it along, so the docs need no
@@ -543,6 +548,7 @@ mod tests {
             "127.0.0.1:8000",
             "192.168.1.10",
             "[::1]:8000",
+            "[::ffff:127.0.0.1]:8000",
             "localhost:8000",
             "server:8000",
             "host.docker.internal:8000",

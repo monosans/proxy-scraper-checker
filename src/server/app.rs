@@ -9,7 +9,11 @@ use std::{
 
 use color_eyre::eyre::{OptionExt as _, WrapErr as _};
 use rustls::ClientConfig;
-use tokio::{net::TcpListener, task::JoinSet, time::Instant};
+use tokio::{
+    net::TcpListener,
+    task::JoinSet,
+    time::{Instant, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{filter::Filter, gateway, pool::Pool};
@@ -223,8 +227,11 @@ impl Server {
             self.pool.wait_for_due().await;
             let due = self.pool.take_due(self.recheck_workers());
             if due.iter().any(|proxy| proxy.protocol == ProxyType::Socks4) {
-                let found = resolve_check_url(&check_url).await;
-                if !found.is_empty() {
+                let lookup = resolve_check_url(&check_url);
+                let patience = self.config.checking.connect_timeout;
+                if let Ok(found) = timeout(patience, lookup).await
+                    && !found.is_empty()
+                {
                     check_url_addrs = Arc::new(found);
                 }
             }

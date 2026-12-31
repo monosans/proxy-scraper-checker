@@ -399,7 +399,7 @@ mod tests {
     };
     use compact_str::CompactString;
     use serde_json::{Value, json};
-    use tower_service::Service as _;
+    use tower::Service as _;
 
     use super::{Server, router};
     use crate::{

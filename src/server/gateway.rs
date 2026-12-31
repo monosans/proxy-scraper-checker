@@ -6,7 +6,15 @@
 //! next proxy is tried as soon as one fails or takes longer than usual, and the
 //! first to deliver an answer wins.
 
-use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use axum::body::Body;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -32,12 +40,14 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, copy_bidirectional},
+    io::{
+        AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf, copy_bidirectional,
+    },
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
-use tower_service::Service as _;
+use tower::{Service as _, service_fn as connector_fn};
 
 use super::{
     api,
@@ -98,6 +108,48 @@ struct Gateway {
     api: axum::Router,
     connector: HttpConnector,
     sessions: parking_lot::Mutex<HashMap<CompactString, Session>>,
+}
+
+/// A connection to a proxy that can read no further than it's asked to.
+struct ProxyStream {
+    stream: TcpStream,
+    byte_by_byte: bool,
+}
+
+impl AsyncRead for ProxyStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.byte_by_byte {
+            return Pin::new(&mut self.stream).poll_read(cx, buf);
+        }
+        let mut byte = [0];
+        let mut read = ReadBuf::new(&mut byte);
+        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read))?;
+        buf.put_slice(read.filled());
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[expect(clippy::missing_trait_methods, reason = "a handshake has nothing to write vectored")]
+impl AsyncWrite for ProxyStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 /// What a client sends first.
@@ -319,7 +371,7 @@ impl Gateway {
         let answer_timeout = self.server.config.checking.timeout;
         let (proxy, (mut stream, answer)) = self
             .race(destination, wish, |proxy| {
-                let stream = self.open(&proxy, Some(destination.clone()));
+                let stream = self.open(&proxy, Some(destination.clone()), false);
                 let hello = hello.clone();
                 async move {
                     let mut stream = stream.await?;
@@ -352,8 +404,12 @@ impl Gateway {
         words: Bytes,
         wish: &Wish,
     ) -> crate::Result<(TcpStream, Bytes)> {
+        // The client waits for the site to speak first.
+        let expects_greeting = words.is_empty();
         let (proxy, mut stream) = self
-            .race(destination, wish, |proxy| self.open(&proxy, Some(destination.clone())))
+            .race(destination, wish, |proxy| {
+                self.open(&proxy, Some(destination.clone()), expects_greeting)
+            })
             .await?;
         stream.write_all(&words).await.inspect_err(|_| self.server.pool.doubt(&proxy))?;
         Ok((stream, Bytes::new()))
@@ -370,7 +426,7 @@ impl Gateway {
         // port 80 when asked to.
         let open = |proxy: &Proxy| {
             let tunnel = (proxy.protocol != ProxyType::Http).then(|| destination.clone());
-            self.open(proxy, tunnel)
+            self.open(proxy, tunnel, false)
         };
 
         if !(head.method.is_safe() && body.is_end_stream()) {
@@ -414,11 +470,13 @@ impl Gateway {
     }
 
     /// Connects to the proxy, and through it to the destination if there is
-    /// one.
+    /// one. The connectors drop what comes right after the proxy's reply, so a
+    /// greeting of the site has to be expected.
     fn open(
         &self,
         proxy: &Proxy,
         destination: Option<Uri>,
+        expects_greeting: bool,
     ) -> impl Future<Output = crate::Result<TcpStream>> + Send + use<> {
         let mut connector = self.connector.clone();
         let address = Uri::try_from(format!("http://{}:{}", proxy.host, proxy.port));
@@ -427,11 +485,20 @@ impl Gateway {
         let connect_timeout = self.server.config.checking.connect_timeout;
         async move {
             let address = address?;
-            let stream = timeout(connect_timeout, async {
+            timeout(connect_timeout, async {
                 let Some(destination) = destination else {
-                    return crate::Result::Ok(connector.call(address).await?);
+                    return crate::Result::Ok(connector.call(address).await?.into_inner());
                 };
-                Ok(match protocol {
+                let connector = connector_fn(move |address| {
+                    let connecting = connector.call(address);
+                    async move {
+                        connecting.await.map(|stream| {
+                            let stream = stream.into_inner();
+                            TokioIo::new(ProxyStream { stream, byte_by_byte: expects_greeting })
+                        })
+                    }
+                });
+                let stream = match protocol {
                     ProxyType::Http => {
                         let mut tunnel = Tunnel::new(address, connector);
                         if let Some(auth) = auth {
@@ -450,11 +517,11 @@ impl Gateway {
                         }
                         socks.call(destination).await?
                     }
-                })
+                };
+                Ok(stream.into_inner().stream)
             })
             .await
-            .wrap_err("took too long to connect")??;
-            Ok(stream.into_inner())
+            .wrap_err("took too long to connect")?
         }
     }
 
@@ -1112,6 +1179,22 @@ mod tests {
         // The other proxy has nothing left to say.
         assert!(ask("").await.starts_with("HTTP/1.1 200 "));
         assert_eq!(asked_for.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_greeting_that_comes_with_the_reply_of_the_proxy_arrives() {
+        let http = "HTTP/1.1 200 OK\r\n\r\nSSH-2.0-site\r\n";
+        let (proxies, _) = proxies([vec![http.into()]]).await;
+        let mut client =
+            TcpStream::connect(gateway(&server_with(proxies).await).await).await.unwrap();
+        client.write_all(b"CONNECT site.test:22 HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        read_head(&mut client).await;
+        let mut greeting = String::new();
+        timeout(Duration::from_secs(20), client.read_to_string(&mut greeting))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(greeting, "SSH-2.0-site\r\n");
     }
 
     #[tokio::test]

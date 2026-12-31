@@ -115,7 +115,7 @@ toml = { version = "=1.2.3", default-features = false, features = [
   "serde",
   "std",
 ] }
-tower-service = "=0.3.3"
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 tracing = { version = "=0.1.45", default-features = false, features = [
   "max_level_debug",
   "release_max_level_debug",

@@ -1696,7 +1696,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "tower-service",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "tui-logger",

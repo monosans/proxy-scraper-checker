@@ -12,6 +12,13 @@ mode = "once"
 
 debug = false
 
+[server]
+host = "127.0.0.1"
+password = ""
+api_port = 8000
+proxy_port = 8080
+proxy_countries = []
+
 [output]
 path = "./out"
 sort_by_speed = true

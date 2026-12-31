@@ -71,7 +71,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 // Proxies vanish without closing their connections.
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
 
-const SESSION_LIFETIME: Duration = Duration::from_mins(30);
+// The one that has gone unused for the longest makes room for a new one.
 const MAX_SESSIONS: usize = 10_000;
 
 const TLS_HANDSHAKE: u8 = 22;
@@ -96,18 +96,17 @@ struct Gateway {
 /// What a client sends first.
 enum FirstWords {
     /// Safe to send through one proxy after another: until it is answered,
-    /// nothing has happened on the site.
-    ClientHello(Bytes),
+    /// nothing has happened on the site. What the client sent right after it
+    /// isn't, as that can already be a request.
+    ClientHello {
+        hello: Bytes,
+        rest: Bytes,
+    },
     Other(Bytes),
 }
 
 pub async fn serve(listener: TcpListener, server: Arc<Server>) -> ! {
-    let mut connector = HttpConnector::new();
-    connector.set_nodelay(true);
-    connector.set_keepalive(Some(KEEP_ALIVE));
-    connector.set_connect_timeout(Some(server.config.checking.connect_timeout));
-    let gateway = Arc::new(Gateway { server, connector, sessions: parking_lot::Mutex::default() });
-
+    let gateway = Arc::new(Gateway::new(server));
     loop {
         match listener.accept().await {
             Ok((client, address)) => {
@@ -123,6 +122,14 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>) -> ! {
 }
 
 impl Gateway {
+    fn new(server: Arc<Server>) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        connector.set_keepalive(Some(KEEP_ALIVE));
+        connector.set_connect_timeout(Some(server.config.checking.connect_timeout));
+        Self { server, connector, sessions: parking_lot::Mutex::default() }
+    }
+
     async fn handle(self: Arc<Self>, client: TcpStream, address: SocketAddr) {
         drop(client.set_nodelay(true));
         let mut first_byte = [0];
@@ -272,7 +279,9 @@ impl Gateway {
     {
         let first_words = read_first_words(&mut client).await?;
         let connected = match first_words {
-            FirstWords::ClientHello(hello) => self.connect_tls(&destination, hello, wish).await,
+            FirstWords::ClientHello { hello, rest } => {
+                self.connect_tls(&destination, hello, rest, wish).await
+            }
             FirstWords::Other(words) => self.connect(&destination, words, wish).await,
         };
         let (mut upstream, reply) = match connected {
@@ -293,10 +302,11 @@ impl Gateway {
         &self,
         destination: &Uri,
         hello: Bytes,
+        rest: Bytes,
         wish: &Wish,
     ) -> crate::Result<(TcpStream, Bytes)> {
         let answer_timeout = self.server.config.checking.timeout;
-        let (proxy, connected) = self
+        let (proxy, (mut stream, answer)) = self
             .race(destination, wish, |proxy| {
                 let stream = self.open(&proxy, Some(destination.clone()));
                 let hello = hello.clone();
@@ -319,7 +329,8 @@ impl Gateway {
             })
             .await?;
         self.server.pool.report(&proxy, true);
-        Ok(connected)
+        stream.write_all(&rest).await?;
+        Ok((stream, answer))
     }
 
     /// Returns a connection to the site as far as the proxy knows, with what
@@ -330,10 +341,10 @@ impl Gateway {
         words: Bytes,
         wish: &Wish,
     ) -> crate::Result<(TcpStream, Bytes)> {
-        let (_, mut stream) = self
+        let (proxy, mut stream) = self
             .race(destination, wish, |proxy| self.open(&proxy, Some(destination.clone())))
             .await?;
-        stream.write_all(&words).await?;
+        stream.write_all(&words).await.inspect_err(|_| self.server.pool.doubt(&proxy))?;
         Ok((stream, Bytes::new()))
     }
 
@@ -359,7 +370,7 @@ impl Gateway {
             // The site may act on it, so it must not get it twice.
             let (proxy, stream) = self.race(&destination, wish, |proxy| open(&proxy)).await?;
             let request = Request::from_parts(prepare(head, &proxy)?, body);
-            return send(stream, request).await;
+            return send(stream, request).await.inspect_err(|_| self.server.pool.doubt(&proxy));
         }
 
         // Shown if every proxy gets one, as then it comes from the site.
@@ -459,18 +470,17 @@ impl Gateway {
 
         loop {
             let mut head_start = None;
-            if tried.len() < MAX_ATTEMPTS && attempts.len() < MAX_ATTEMPTS_AT_ONCE {
-                let pinned = if tried.is_empty() { self.pinned(wish) } else { None };
+            if tried.len() < MAX_ATTEMPTS
+                && attempts.len() < MAX_ATTEMPTS_AT_ONCE
+                && let Some(next) = self.choose(wish, &tried)
+            {
+                let PooledProxy { proxy, latency, .. } = next;
                 // Only a failure moves a session to another proxy.
-                let is_pinned = pinned.is_some();
-                if let Some(next) = pinned.or_else(|| pool.next(&wish.filter, &tried)) {
-                    let PooledProxy { proxy, latency, .. } = next;
-                    head_start =
-                        (!is_pinned).then(|| latency.clamp(MIN_HEAD_START, MAX_HEAD_START));
-                    tried.push(Arc::clone(&proxy));
-                    let attempt = attempt(Arc::clone(&proxy));
-                    attempts.spawn(async move { (proxy, attempt.await) });
-                }
+                head_start =
+                    wish.session.is_none().then(|| latency.clamp(MIN_HEAD_START, MAX_HEAD_START));
+                tried.push(Arc::clone(&proxy));
+                let attempt = attempt(Arc::clone(&proxy));
+                attempts.spawn(async move { (proxy, attempt.await) });
             }
 
             let result = tokio::select! {
@@ -486,7 +496,6 @@ impl Gateway {
                             pool.report(&proxy, false);
                         }
                     }
-                    self.pin(wish, &proxy);
                     return Ok((proxy, value));
                 }
                 Some(Ok((proxy, Err(e)))) => {
@@ -503,9 +512,10 @@ impl Gateway {
             }
         }
 
-        if tried.is_empty() {
+        let Some(first) = tried.first() else {
             return Err(eyre!("no working proxy matches"));
-        }
+        };
+        self.move_back(wish, first, &tried);
         // It can be the site or our own network just as well.
         for proxy in &failed {
             pool.doubt(proxy);
@@ -513,24 +523,40 @@ impl Gateway {
         Err(eyre!("tried {} proxies, and none got an answer", tried.len()))
     }
 
-    fn pinned(&self, wish: &Wish) -> Option<PooledProxy> {
-        let session = wish.session.as_ref()?;
-        let proxy = self.sessions.lock().get(session).map(|session| Arc::clone(&session.proxy))?;
-        self.server.pool.get(&proxy, &wish.filter)
+    /// The proxy for the next attempt. Everyone in a session gets the same one,
+    /// however many of them ask at once.
+    fn choose(&self, wish: &Wish, tried: &[Arc<Proxy>]) -> Option<PooledProxy> {
+        let pool = &self.server.pool;
+        let Some(name) = &wish.session else {
+            return pool.next(&wish.filter, tried);
+        };
+        let mut sessions = self.sessions.lock();
+        let next = sessions
+            .get(name)
+            .filter(|session| !tried.contains(&session.proxy))
+            .and_then(|session| pool.get(&session.proxy, &wish.filter))
+            .or_else(|| pool.next(&wish.filter, tried))?;
+        if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(name) {
+            let oldest = sessions.iter().min_by_key(|(_, session)| session.last_used);
+            if let Some(oldest) = oldest.map(|(name, _)| name.clone()) {
+                sessions.remove(&oldest);
+            }
+        }
+        let session = Session { proxy: Arc::clone(&next.proxy), last_used: Instant::now() };
+        sessions.insert(name.clone(), session);
+        drop(sessions);
+        Some(next)
     }
 
-    fn pin(&self, wish: &Wish, proxy: &Arc<Proxy>) {
-        let Some(session) = &wish.session else {
-            return;
-        };
-        let now = Instant::now();
-        let mut sessions = self.sessions.lock();
-        if sessions.len() >= MAX_SESSIONS {
-            sessions.retain(|_, session| {
-                now.saturating_duration_since(session.last_used) < SESSION_LIFETIME
-            });
+    /// When nothing worked, the site may be to blame, and that's no reason for a
+    /// session to change its proxy.
+    fn move_back(&self, wish: &Wish, first: &Arc<Proxy>, tried: &[Arc<Proxy>]) {
+        if let Some(name) = &wish.session
+            && let Some(session) = self.sessions.lock().get_mut(name)
+            && tried.contains(&session.proxy)
+        {
+            session.proxy = Arc::clone(first);
         }
-        sessions.insert(session.clone(), Session { proxy: Arc::clone(proxy), last_used: now });
     }
 }
 
@@ -540,44 +566,46 @@ where
     C: AsyncRead + Unpin,
 {
     let mut words = Vec::with_capacity(4096);
-    let is_hello = timeout(FIRST_WORDS_TIMEOUT, async {
+    let hello_length = timeout(FIRST_WORDS_TIMEOUT, async {
         loop {
-            if let Some(is_hello) = is_client_hello(&words) {
-                return Ok(is_hello);
+            if let Some(length) = client_hello_length(&words) {
+                return Ok(length);
             }
             if client.read_buf(&mut words).await? == 0 {
-                return crate::Result::Ok(false);
+                return crate::Result::Ok(0);
             }
         }
     })
-    .await;
-    let is_hello = match is_hello {
-        Ok(is_hello) => is_hello?,
-        Err(_) => false,
-    };
-    let words = Bytes::from(words);
-    Ok(if is_hello { FirstWords::ClientHello(words) } else { FirstWords::Other(words) })
+    .await
+    .unwrap_or(Ok(0))?;
+    let mut hello = Bytes::from(words);
+    if hello_length == 0 {
+        return Ok(FirstWords::Other(hello));
+    }
+    let rest = hello.split_off(hello_length);
+    Ok(FirstWords::ClientHello { hello, rest })
 }
 
-/// Whether it's a whole `ClientHello`, once there is enough to tell.
-fn is_client_hello(words: &[u8]) -> Option<bool> {
+/// How long the `ClientHello` is, once all of it is there. 0 if it's something
+/// else.
+fn client_hello_length(words: &[u8]) -> Option<usize> {
     let Some((&[record_type, _, _, high, low], message)) =
         words.split_first_chunk::<TLS_HEADER_BYTES>()
     else {
-        return words.first().is_some_and(|&first| first != TLS_HANDSHAKE).then_some(false);
+        return words.first().is_some_and(|&first| first != TLS_HANDSHAKE).then_some(0);
     };
     let record_bytes = (usize::from(high) << 8_u32) | usize::from(low);
     if record_type != TLS_HANDSHAKE || record_bytes > MAX_TLS_RECORD_BYTES {
-        return Some(false);
+        return Some(0);
     }
     let &[_, high, middle, low] = message.first_chunk::<TLS_MESSAGE_HEADER_BYTES>()?;
     let message_bytes =
         (usize::from(high) << 16_u32) | (usize::from(middle) << 8_u32) | usize::from(low);
     // Split over several records, it isn't worth putting back together.
     if message_bytes.saturating_add(TLS_MESSAGE_HEADER_BYTES) > record_bytes {
-        return Some(false);
+        return Some(0);
     }
-    (message.len() >= record_bytes).then_some(true)
+    (message.len() >= record_bytes).then(|| record_bytes.saturating_add(TLS_HEADER_BYTES))
 }
 
 fn basic_auth(username: &str, password: &str) -> crate::Result<HeaderValue> {
@@ -663,10 +691,10 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::{TcpListener, TcpStream},
-        time::{Instant, timeout},
+        time::{Instant, sleep, timeout},
     };
 
-    use super::{Bytes, is_client_hello, serve};
+    use super::{Gateway, MAX_SESSIONS, Wish, client_hello_length, serve};
     use crate::{
         http::tests::{Requests, serve as serve_replies, serve_then_stall},
         proxy::Proxy,
@@ -724,6 +752,8 @@ mod tests {
                 let length = client.read(&mut words).await.unwrap();
                 received.lock().push(format!("{:?}", words.get(..length).unwrap()));
                 client.write_all(answer).await.unwrap();
+                let length = client.read(&mut words).await.unwrap_or_default();
+                received.lock().push(format!("{:?}", words.get(..length).unwrap()));
             }
         });
         (http_proxy(address), requests)
@@ -838,6 +868,8 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
         let received: Vec<_> = requests.iter().map(|requests| requests.lock().len()).collect();
         assert_eq!(received, [1, 0]);
+        // It could be the proxy, so it's checked right away.
+        assert_eq!(server.pool.take_due(10).len(), 1);
     }
 
     #[tokio::test]
@@ -911,6 +943,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requests_that_start_a_session_together_share_its_proxy() {
+        let (proxies, requests) =
+            proxies([vec![HANG_UP.into(); 2], vec![page("b"); 2], vec![page("c"); 2]]).await;
+        let gateway = gateway(&server_with(proxies).await).await;
+        let session = with_username("session-anna");
+
+        let (first, second) = tokio::join!(get(gateway, &session), get(gateway, &session));
+
+        assert!(first.ends_with('b') && second.ends_with('b'), "{first}\n{second}");
+        assert_eq!(requests.last().unwrap().lock().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_site_that_is_down_moves_no_session() {
+        let (proxies, _) =
+            proxies([vec![HANG_UP.into(), page("a")], vec![HANG_UP.into(), page("b")]]).await;
+        let gateway = gateway(&server_with(proxies).await).await;
+        let session = with_username("session-anna");
+        assert!(get(gateway, &session).await.starts_with("HTTP/1.1 502 "));
+        assert!(get(gateway, &session).await.ends_with('a'));
+    }
+
+    #[tokio::test]
+    async fn the_longest_unused_session_makes_room_for_a_new_one() {
+        let server = server_with(vec![http_proxy("127.0.0.1:9".parse().unwrap())]).await;
+        let gateway = Gateway::new(server);
+        let wish = |session: usize| Wish::parse(&format!("session-{session}"), &[]).unwrap();
+        for session in 0..MAX_SESSIONS {
+            assert!(gateway.choose(&wish(session), &[]).is_some());
+        }
+        // Used again, so it's no longer the oldest.
+        assert!(gateway.choose(&wish(0), &[]).is_some());
+        assert!(gateway.choose(&wish(MAX_SESSIONS), &[]).is_some());
+
+        let sessions = gateway.sessions.lock();
+        assert_eq!(sessions.len(), MAX_SESSIONS);
+        assert!(sessions.contains_key("0") && !sessions.contains_key("1"));
+        drop(sessions);
+    }
+
+    #[tokio::test]
     async fn what_cannot_be_done_is_explained() {
         let (proxies, _) = proxies([vec![]]).await;
         let gateway = gateway(&server_with(proxies).await).await;
@@ -935,7 +1008,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_proxy_that_answers_for_the_site_is_replaced() {
-        let (liar, _) = tunnel_proxy(b"HTTP/1.1 200 OK\r\n\r\nBuy a proxy!").await;
+        let (liar, lied_to) = tunnel_proxy(b"HTTP/1.1 200 OK\r\n\r\nBuy a proxy!").await;
         let (honest, requests) = tunnel_proxy(SERVER_HELLO).await;
         let ports = [liar.port, honest.port];
         let server = server_with(vec![liar, honest]).await;
@@ -944,14 +1017,24 @@ mod tests {
         client.write_all(b"CONNECT site.test:443 HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
         let head = read_head(&mut client).await;
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-        client.write_all(CLIENT_HELLO).await.unwrap();
+        // The early data may be a request, so only one proxy gets it.
+        client.write_all(&[CLIENT_HELLO, b"early data"].concat()).await.unwrap();
         let mut answer = [0; SERVER_HELLO.len()];
         timeout(Duration::from_secs(20), client.read_exact(&mut answer)).await.unwrap().unwrap();
 
         assert_eq!(answer, SERVER_HELLO);
+        timeout(Duration::from_secs(20), async {
+            while requests.lock().len() < 3 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*lied_to.lock().get(1).unwrap(), format!("{CLIENT_HELLO:?}"));
         let requests = requests.lock();
         assert!(requests.first().unwrap().starts_with("CONNECT site.test:443 HTTP/1.1\r\n"));
         assert_eq!(*requests.get(1).unwrap(), format!("{CLIENT_HELLO:?}"));
+        assert_eq!(*requests.get(2).unwrap(), format!("{:?}", b"early data"));
         drop(requests);
         assert!(reliabilities(&server, &[ports[0]]) < [0.5_f64].into());
         assert!(reliabilities(&server, &[ports[1]]) > [0.5_f64].into());
@@ -1027,17 +1110,17 @@ mod tests {
         let mut part = CLIENT_HELLO;
         while let Some((_, shorter)) = part.split_last() {
             part = shorter;
-            assert_eq!(is_client_hello(part), None, "{part:?}");
+            assert_eq!(client_hello_length(part), None, "{part:?}");
         }
-        assert_eq!(is_client_hello(CLIENT_HELLO), Some(true));
-        let with_more: Bytes = [CLIENT_HELLO, b"early data"].concat().into();
-        assert_eq!(is_client_hello(&with_more), Some(true));
+        assert_eq!(client_hello_length(CLIENT_HELLO), Some(CLIENT_HELLO.len()));
+        let with_more = [CLIENT_HELLO, b"early data"].concat();
+        assert_eq!(client_hello_length(&with_more), Some(CLIENT_HELLO.len()));
 
-        assert_eq!(is_client_hello(b"GET / HTTP/1.1"), Some(false));
-        assert_eq!(is_client_hello(b"S"), Some(false));
+        assert_eq!(client_hello_length(b"GET / HTTP/1.1"), Some(0));
+        assert_eq!(client_hello_length(b"S"), Some(0));
         // A record longer than TLS allows.
-        assert_eq!(is_client_hello(&[22, 3, 1, 0xFF, 0xFF]), Some(false));
+        assert_eq!(client_hello_length(&[22, 3, 1, 0xFF, 0xFF]), Some(0));
         // A message that goes on in the next record.
-        assert_eq!(is_client_hello(&[22, 3, 1, 0, 5, 1, 0, 1, 0, 0]), Some(false));
+        assert_eq!(client_hello_length(&[22, 3, 1, 0, 5, 1, 0, 1, 0, 0]), Some(0));
     }
 }

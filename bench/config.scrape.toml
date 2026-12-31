@@ -17,6 +17,13 @@ mode = "once"
 
 debug = false
 
+[server]
+host = "127.0.0.1"
+password = ""
+api_port = 8000
+proxy_port = 8080
+proxy_countries = []
+
 [output]
 path = "./bench-out"
 # natural_sort_key, not the timing order: deterministic, and it exercises the

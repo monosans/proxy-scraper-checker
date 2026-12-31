@@ -2,7 +2,7 @@
 //! through the API, or behind a single address through the gateway.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -76,9 +76,10 @@ impl Server {
 
     async fn check(
         self: &Arc<Self>,
-        proxies: Vec<Proxy>,
+        mut proxies: Vec<Proxy>,
         token: CancellationToken,
     ) -> crate::Result<()> {
+        proxies.retain(|proxy| !self.pool.contains(proxy) && !is_ours(proxy, &self.settings));
         let max_workers = self
             .config
             .checking
@@ -145,9 +146,7 @@ impl Server {
         .await;
         self.open_geo_db().await;
 
-        let mut proxies = collected?;
-        proxies.retain(|proxy| !self.pool.contains(proxy) && !is_ours(proxy, &self.settings));
-        self.check(proxies, token).await?;
+        self.check(collected?, token).await?;
         self.save().await
     }
 
@@ -259,7 +258,11 @@ pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result
     let shown = |listener: &TcpListener| -> crate::Result<SocketAddr> {
         let mut address = listener.local_addr()?;
         if address.ip().is_unspecified() {
-            address.set_ip(Ipv4Addr::LOCALHOST.into());
+            address.set_ip(if address.is_ipv4() {
+                Ipv4Addr::LOCALHOST.into()
+            } else {
+                Ipv6Addr::LOCALHOST.into()
+            });
         }
         Ok(address)
     };
@@ -442,7 +445,13 @@ pub mod tests {
         let saved = std::fs::read_to_string(output.join("proxies").join("all.txt")).unwrap();
         assert_eq!(saved.trim_end(), format!("http://{proxy}"));
 
-        let second = updating_server(output, source.to_str().unwrap().into()).await;
+        let second = updating_server(output.clone(), source.to_str().unwrap().into()).await;
+        // The port of the gateway may have changed to one that was saved.
+        let mut third = updating_server(output.clone(), source.to_str().unwrap().into()).await;
+        Arc::get_mut(&mut third).unwrap().settings.proxy_port = proxy.port();
+        third.restore(CancellationToken::new()).await.unwrap();
+        assert_eq!(third.pool.len(), 0);
+
         second.restore(CancellationToken::new()).await.unwrap();
         assert!(second.pool.contains(&http_proxy(proxy)));
         assert!(second.is_starting());

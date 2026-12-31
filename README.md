@@ -455,7 +455,8 @@ proxy = "http://127.0.0.1:8080"
 print(requests.get("https://ipv4.icanhazip.com", proxies={"http": proxy, "https": proxy}).text)
 ```
 
-- Every new connection goes out through another proxy. A program that keeps its connection open keeps its proxy too.
+- Every new connection goes out through another proxy. With `http://` sites, every request does.
+- To stay with one proxy, use `session` from the table below.
 - If a proxy fails or is slow to answer, the next one takes over by itself.
 - `https://` sites stay encrypted all the way, so a proxy can't read or change them. With `http://` sites it can: never send passwords there.
 

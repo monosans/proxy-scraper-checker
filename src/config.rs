@@ -167,6 +167,18 @@ impl Config {
             ));
         }
 
+        // Programs name the site they want, which not every SOCKS4 proxy can
+        // look up, and a check that goes to an address doesn't find that out.
+        if server.is_some()
+            && raw_config.scraping.socks4.enabled
+            && raw_config.checking.check_url.as_ref().is_some_and(|url| url.domain().is_none())
+        {
+            return Err(eyre!(
+                "in config, mode = \"server\" needs a 'checking.check_url' with a name instead of \
+                 an IP address, or 'scraping.socks4' disabled"
+            ));
+        }
+
         if let Some(server) = &server
             && !server.proxy_countries.is_empty()
             && !raw_config.output.json.include_geolocation
@@ -329,6 +341,21 @@ pub mod tests {
         raw_config.checking.check_url = None;
         let error = Config::from_raw_config(raw_config).await.err().unwrap();
         assert!(error.to_string().contains("'checking.check_url'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_server_checks_that_socks4_proxies_look_up_names() {
+        let load = |socks4_enabled| {
+            let mut raw_config: RawConfig = toml::from_str(include_str!("../config.toml")).unwrap();
+            raw_config.mode = Mode::Server;
+            raw_config.output.path = PathBuf::from("target");
+            raw_config.checking.check_url = Some("https://192.0.2.1/".parse().unwrap());
+            raw_config.scraping.socks4.enabled = socks4_enabled;
+            Config::from_raw_config(raw_config)
+        };
+        let error = load(true).await.err().unwrap();
+        assert!(error.to_string().contains("'scraping.socks4' disabled"), "{error}");
+        load(false).await.unwrap();
     }
 
     #[tokio::test]

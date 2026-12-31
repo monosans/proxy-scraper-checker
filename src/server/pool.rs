@@ -49,6 +49,9 @@ struct Entry {
     exit_ip: Option<Ipv4Addr>,
     country: Option<Country>,
     reliability: f64,
+    // How many successes there had been, with any proxy, when this one started
+    // to fail.
+    failing_since: Option<u64>,
     // It failed a client, and only a check can tell whose fault that was.
     doubted: bool,
     // The turn it was last given out in.
@@ -67,16 +70,12 @@ impl Entry {
         tries_wasted.mul_add(FAILURE_COST_SECONDS, self.latency.as_secs_f64())
     }
 
-    fn learn(&mut self, worked: bool, now: Instant) {
+    fn learn(&mut self, worked: bool, successes: u64) {
         let target = if worked { 1.0_f64 } else { 0.0_f64 };
         self.reliability += target.algebraic_sub(self.reliability).algebraic_mul(LEARNING_RATE);
         self.doubted = false;
-        self.check_interval = if worked {
-            self.check_interval.saturating_mul(2).min(MAX_CHECK_INTERVAL)
-        } else {
-            MIN_CHECK_INTERVAL
-        };
-        self.check_after(self.check_interval, now);
+        self.failing_since =
+            if worked { None } else { Some(self.failing_since.unwrap_or(successes)) };
     }
 
     fn check_after(&mut self, delay: Duration, now: Instant) {
@@ -89,6 +88,8 @@ impl Entry {
 struct State {
     entries: HashMap<Arc<Proxy>, Entry>,
     turn: u64,
+    // How many times a proxy worked, whichever it was.
+    successes: u64,
     geo_db: Option<IpDb>,
     // How likely the proxies are to have failed this many times in a row on
     // their own. Any that works starts the row over.
@@ -101,6 +102,7 @@ impl Default for State {
         Self {
             entries: HashMap::default(),
             turn: 0,
+            successes: 0,
             geo_db: None,
             failing_chance: 1.0,
             offline: false,
@@ -109,7 +111,18 @@ impl Default for State {
 }
 
 impl State {
+    fn went_offline(&mut self) {
+        if !self.offline {
+            self.offline = true;
+            tracing::warn!(
+                "Every proxy fails, so this computer is probably offline. Keeping them until one \
+                 works again"
+            );
+        }
+    }
+
     fn went_online(&mut self) {
+        self.successes = self.successes.saturating_add(1);
         self.failing_chance = 1.0_f64;
         if self.offline {
             self.offline = false;
@@ -200,6 +213,7 @@ impl Pool {
             exit_ip,
             country: state.country_of(exit_ip),
             reliability: NEW_PROXY_RELIABILITY,
+            failing_since: None,
             doubted: false,
             last_turn: 0,
             check_interval: MIN_CHECK_INTERVAL,
@@ -318,16 +332,13 @@ impl Pool {
                 .map(|entry| 1.0_f64.algebraic_sub(entry.reliability.min(MAX_CERTAINTY)))
                 .product();
             state.failing_chance *= chance;
-            if !state.offline && state.failing_chance < OUTAGE_CHANCE {
-                state.offline = true;
-                tracing::warn!(
-                    "Every proxy fails, so this computer is probably offline. Keeping them until \
-                     one works again"
-                );
+            if state.failing_chance < OUTAGE_CHANCE {
+                state.went_offline();
             }
         }
 
         let offline = state.offline;
+        let successes = state.successes;
         for (proxy, result) in results {
             let country = result.and_then(|(_, exit_ip)| state.country_of(exit_ip));
             let Some(entry) = state.entries.get_mut(&proxy) else {
@@ -337,7 +348,13 @@ impl Pool {
                 entry.check_after(MIN_CHECK_INTERVAL, now);
                 continue;
             }
-            entry.learn(result.is_some(), now);
+            entry.learn(result.is_some(), successes);
+            entry.check_interval = if result.is_some() {
+                entry.check_interval.saturating_mul(2).min(MAX_CHECK_INTERVAL)
+            } else {
+                MIN_CHECK_INTERVAL
+            };
+            entry.check_after(entry.check_interval, now);
             if let Some((latency, exit_ip)) = result {
                 entry.latency = entry
                     .latency
@@ -349,23 +366,42 @@ impl Pool {
                     entry.country = country;
                 }
             }
-            if entry.reliability < MIN_RELIABILITY {
+            // With no success since, it may not be the proxy that fails.
+            if entry.reliability < MIN_RELIABILITY
+                && entry.failing_since.is_some_and(|since| since < successes)
+            {
                 state.entries.remove(&proxy);
             }
         }
+
+        // A few proxies can't fail often enough for `OUTAGE_CHANCE`.
+        if state.entries.values().all(|entry| entry.failing_since.is_some())
+            && state.entries.values().any(|entry| entry.reliability < MIN_RELIABILITY)
+        {
+            state.went_offline();
+        }
     }
 
-    /// Learns from what happened when a client used the proxy.
+    /// Learns from what happened when a client used the proxy. It still gets its
+    /// checks, as they find out more than that, and at once if it failed.
     pub fn report(&self, proxy: &Proxy, worked: bool) {
         let mut state = self.state.lock();
         if worked {
             state.went_online();
         }
+        let successes = state.successes;
         if let Some(entry) = state.entries.get_mut(proxy) {
-            entry.learn(worked, Instant::now());
+            entry.learn(worked, successes);
+            if !worked {
+                entry.next_check = Instant::now();
+            }
             if entry.reliability < MIN_RELIABILITY {
                 state.entries.remove(proxy);
             }
+        }
+        drop(state);
+        if !worked {
+            self.check_sooner.notify_one();
         }
     }
 
@@ -578,6 +614,22 @@ mod tests {
         assert!(failed.elapsed() < MIN_CHECK_INTERVAL.mul_f64(1.3));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn clients_do_not_put_off_the_checks() {
+        let pool = pool_of(1..=1);
+        for _ in 0..8_u8 {
+            advance(Duration::from_secs(5)).await;
+            pool.report(&proxy(1), true);
+        }
+        assert_eq!(pool.take_due(10).len(), 1);
+
+        check_all(&pool, true);
+        assert!(pool.take_due(10).is_empty());
+        pool.report(&proxy(1), false);
+        timeout(Duration::from_millis(1), pool.wait_for_due()).await.unwrap();
+        assert_eq!(pool.take_due(10).len(), 1);
+    }
+
     #[test]
     fn an_outage_costs_no_proxies() {
         let logs = capture_logs();
@@ -594,6 +646,47 @@ mod tests {
         drop(logs);
         assert_eq!(text.matches("this computer is probably offline").count(), 1, "{text}");
         assert_eq!(text.matches("Proxies answer again").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn an_outage_costs_a_small_pool_nothing_either() {
+        for size in 1..=8 {
+            let pool = pool_of(1..=size);
+            check_all(&pool, true);
+            // Not all of them are due at the same time.
+            for round in 0..40_u16 {
+                let port = round.checked_rem(size).unwrap().saturating_add(1);
+                pool.finish_round(vec![(Arc::new(proxy(port)), None)]);
+            }
+            assert_eq!(pool.len(), usize::from(size));
+            assert!(pool.is_offline());
+        }
+    }
+
+    #[test]
+    fn a_dead_proxy_waiting_for_the_others_is_no_outage() {
+        let pool = pool_of(1..=2);
+        for _ in 0..20_u8 {
+            pool.finish_round(vec![(Arc::new(proxy(1)), None)]);
+        }
+        assert!(!pool.is_offline());
+        pool.finish_round(vec![(Arc::new(proxy(2)), Some((LATENCY, None)))]);
+        pool.finish_round(vec![(Arc::new(proxy(1)), None)]);
+        assert_eq!(ports(&pool), [2]);
+    }
+
+    #[test]
+    fn a_dead_proxy_is_only_kept_until_another_one_works() {
+        let pool = pool_of(1..=1);
+        for _ in 0..20_u8 {
+            check_all(&pool, false);
+        }
+        assert!(pool.is_offline());
+
+        pool.add(CheckedProxy { proxy: proxy(2), latency: LATENCY, exit_ip: None });
+        assert!(!pool.is_offline());
+        check_all(&pool, false);
+        assert_eq!(ports(&pool), [2]);
     }
 
     #[test]

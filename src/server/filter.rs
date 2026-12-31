@@ -84,8 +84,11 @@ impl Wish {
             filter: Filter { countries: default_countries.to_vec(), ..Filter::default() },
             session: None,
         };
-        let mut parts = if username == ANYTHING { "" } else { username }.split('-');
-        while let Some(name) = parts.next().filter(|name| !name.is_empty()) {
+        if username.is_empty() || username == ANYTHING {
+            return Ok(wish);
+        }
+        let mut parts = username.split('-');
+        while let Some(name) = parts.next() {
             let value = parts.next().filter(|value| !value.is_empty()).ok_or_eyre(format!(
                 "'{name}' has no value in the proxy username. {USERNAME_HELP}"
             ))?;
@@ -177,7 +180,16 @@ mod tests {
 
     #[test]
     fn a_mistake_in_the_username_is_never_ignored() {
-        for wrong in ["user", "contry-us", "country", "country-germany", "protocol-ftp"] {
+        for wrong in [
+            "user",
+            "contry-us",
+            "country",
+            "country-germany",
+            "protocol-ftp",
+            "session-a--country-us",
+            "session-a-",
+            "-",
+        ] {
             assert!(Wish::parse(wrong, &[]).is_err(), "{wrong}");
         }
     }

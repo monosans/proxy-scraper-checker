@@ -218,9 +218,9 @@ mod tests {
 
     #[test]
     fn a_config_from_before_the_server_still_works() {
-        let (before, rest) = SHIPPED_CONFIG.split_once("[server]").unwrap();
-        let (_, after) = rest.split_once("\n[output]").unwrap();
-        let old = format!("{}\n[output]{after}", before.replace("mode = \"once\"", ""));
+        let (before, rest) = SHIPPED_CONFIG.split_once("\n[server]").unwrap();
+        let (_, after) = rest.split_once("\n[checking]").unwrap();
+        let old = format!("{}\n[checking]{after}", before.replace("mode = \"once\"", ""));
         assert!(!old.contains("\nmode = "));
 
         let old: RawConfig = toml::from_str(&old).unwrap();

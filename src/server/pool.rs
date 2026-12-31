@@ -204,9 +204,8 @@ impl Pool {
     }
 
     /// Takes in a proxy that has just passed a check.
-    pub fn add(&self, checked: CheckedProxy) -> Arc<Proxy> {
+    pub fn add(&self, checked: CheckedProxy) {
         let CheckedProxy { proxy, latency, exit_ip } = checked;
-        let proxy = Arc::new(proxy);
         let now = Instant::now();
         let mut state = self.state.lock();
         let mut entry = Entry {
@@ -221,15 +220,10 @@ impl Pool {
             next_check: now,
         };
         entry.check_after(MIN_CHECK_INTERVAL, now);
-        state.entries.entry(Arc::clone(&proxy)).or_insert(entry);
+        state.entries.entry(Arc::new(proxy)).or_insert(entry);
         state.went_online();
         drop(state);
         self.check_sooner.notify_one();
-        proxy
-    }
-
-    pub fn remove(&self, proxy: &Proxy) {
-        self.state.lock().entries.remove(proxy);
     }
 
     /// Everything that matches, the best first.

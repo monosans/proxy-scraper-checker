@@ -108,13 +108,10 @@ impl Server {
     // Without a password, the check of a proxy that is this server works too, and
     // it would then send its clients in circles.
     async fn admit(&self, checked: CheckedProxy) {
-        let proxy = self.pool.add(checked);
-        if self.settings.host.is_loopback() || !self.settings.password.is_empty() {
-            return;
-        }
+        let is_open = !self.settings.host.is_loopback() && self.settings.password.is_empty();
         let patience = self.config.checking.connect_timeout;
-        if gateway::leads_back(&proxy, self.instance, patience).await {
-            self.pool.remove(&proxy);
+        if !(is_open && gateway::leads_back(&checked.proxy, self.instance, patience).await) {
+            self.pool.add(checked);
         }
     }
 
@@ -321,7 +318,7 @@ pub mod tests {
     };
     use crate::{
         config::tests::{temp_directory, test_config},
-        http::tests::serve,
+        http::tests::{serve, serve_then_stall},
         proxy::{CheckedProxy, Proxy, ProxyType},
         raw_config::{Mode, RawConfig, SourceConfig},
         utils::is_container,
@@ -418,6 +415,14 @@ pub mod tests {
 
         assert_eq!(server.pool.len(), 1);
         assert!(server.pool.contains(&http_proxy(stranger)));
+
+        // Nobody gets one before it's clear whose it is.
+        let (silent, _held) = serve_then_stall("").await;
+        let proxy = http_proxy(silent);
+        let admission =
+            server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None });
+        assert!(timeout(Duration::from_millis(100), admission).await.is_err());
+        assert_eq!(server.pool.len(), 1);
     }
 
     #[tokio::test]

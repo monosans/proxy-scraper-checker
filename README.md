@@ -440,7 +440,7 @@ By default the program finds working proxies, saves them to files and exits. In 
    curl http://127.0.0.1:8833/proxy
    ```
 
-   After the first start, give it a minute to find proxies. Later starts begin with the saved ones.
+   After the first start, give it a minute to find proxies. Later starts begin with the saved ones, if `output.txt` is on in `config.toml`.
 
 The `[server]` section of `config.toml` has the port, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
 

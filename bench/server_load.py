@@ -37,6 +37,10 @@ import time
 PORT = 18445
 SITE_PORT = 18444
 WORKING = 300
+# A closed connection keeps its port for 30 seconds on macOS and two minutes on
+# Windows, and both have only 16384 of them for three connections a request.
+# Linux takes such a port again when it needs one.
+REQUESTS = 20_000 if sys.platform == "linux" else 4_000
 CLIENTS = 64
 # Every proxy is checked again within 23 to 38 seconds after it's found.
 PAUSE = 35.0
@@ -150,7 +154,7 @@ def resident_kb(pid: int) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--requests", type=int, default=20_000)
+    parser.add_argument("--requests", type=int, default=REQUESTS)
     parser.add_argument("--settled")
     parser.add_argument("--pid", type=int)
     parser.add_argument("command", nargs=argparse.REMAINDER)

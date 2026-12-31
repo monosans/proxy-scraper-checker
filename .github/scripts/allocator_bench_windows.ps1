@@ -322,6 +322,13 @@ try {
           }
         }
 
+        # Closed connections keep their ports for two minutes, and the ones of
+        # the last repetition leave too few for this one.
+        while ($workload -eq 'server' -and
+            @(Get-NetTCPConnection -State TimeWait -ErrorAction SilentlyContinue).Count -gt 1000) {
+          Start-Sleep 5
+        }
+
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $p = [System.Diagnostics.Process]::Start($psi)
         # Drain both pipes concurrently; reading one to completion first

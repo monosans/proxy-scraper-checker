@@ -51,7 +51,7 @@ log = { version = "=0.4.35", features = [
   "release_max_level_debug",
   "std",
 ] }
-maxminddb = { version = "=0.34.1", features = ["mmap"] }
+maxminddb = { version = "=0.35.0", features = ["mmap"] }
 mimalloc = { version = "=3.7.3", optional = true }
 parking_lot = "=0.13.0"
 rapidhash = { version = "=4.5.1", features = ["unsafe"] }

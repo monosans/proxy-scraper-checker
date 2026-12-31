@@ -91,7 +91,10 @@ pub async fn check_all(
         check_url,
         proxies,
         workers_count,
-        move |checked| found.lock().push(checked),
+        move |checked| {
+            found.lock().push(checked);
+            std::future::ready(())
+        },
         token,
         #[cfg(feature = "tui")]
         tx,
@@ -100,13 +103,14 @@ pub async fn check_all(
     Ok(Arc::into_inner(checked_proxies).ok_or_eyre("failed to unwrap Arc")?.into_inner())
 }
 
-// Hands every working proxy to `found` as soon as its check is over.
+// Hands every working proxy to `found` as soon as its check is over. What that
+// does counts as a part of the check.
 #[expect(
     clippy::too_many_lines,
     reason = "the workers share seven handles with the setup around them, which would all become \
               arguments"
 )]
-pub async fn check_each<F>(
+pub async fn check_each<F, Fut>(
     config: Arc<Config>,
     check_url: url::Url,
     proxies: Vec<Proxy>,
@@ -116,7 +120,8 @@ pub async fn check_each<F>(
     #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
 ) -> crate::Result<()>
 where
-    F: Fn(CheckedProxy) + Send + Sync + 'static,
+    F: Fn(CheckedProxy) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send,
 {
     let workers_count = max_workers.min(proxies.len());
     if workers_count == 0 {
@@ -199,7 +204,7 @@ where
                                 address: format_compact!("{}:{}", proxy.host, proxy.port),
                                 latency,
                             })));
-                            found(CheckedProxy { proxy, latency, exit_ip });
+                            found(CheckedProxy { proxy, latency, exit_ip }).await;
                         }
                         Err(e) if tracing::event_enabled!(tracing::Level::DEBUG) => {
                             tracing::debug!(

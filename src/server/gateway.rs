@@ -393,9 +393,6 @@ impl Gateway {
                         timeout(RESPONSE_TIMEOUT, send(stream.await?, request)).await??;
                     let status = response.status();
                     match status {
-                        StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-                            Err(eyre!("the proxy wants a password"))
-                        }
                         StatusCode::BAD_GATEWAY
                         | StatusCode::SERVICE_UNAVAILABLE
                         | StatusCode::GATEWAY_TIMEOUT => {
@@ -717,6 +714,9 @@ where
         .await?;
     tokio::spawn(connection);
     let mut response = sender.send_request(request).await?;
+    if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return Err(eyre!("the proxy wants a password"));
+    }
     remove_connection_headers(response.headers_mut());
     Ok(response.map(Either::Left))
 }
@@ -892,21 +892,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_changes_something_is_sent_once() {
-        let (proxies, requests) = proxies([vec![HANG_UP.into()], vec![page("again")]]).await;
-        let server = server_with(proxies).await;
+        for failure in [HANG_UP, WANTS_PASSWORD] {
+            let (proxies, requests) = proxies([vec![failure.into()], vec![page("again")]]).await;
+            let server = server_with(proxies).await;
 
-        let answer = exchange(
-            gateway(&server).await,
-            "POST http://site.test/pay HTTP/1.1\r\nHost: site.test\r\nContent-Length: \
-             0\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+            let answer = exchange(
+                gateway(&server).await,
+                "POST http://site.test/pay HTTP/1.1\r\nHost: site.test\r\nContent-Length: \
+                 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
 
-        assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
-        let received: Vec<_> = requests.iter().map(|requests| requests.lock().len()).collect();
-        assert_eq!(received, [1, 0]);
-        // It could be the proxy, so it's checked right away.
-        assert_eq!(server.pool.take_due(10).len(), 1);
+            assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+            let received: Vec<_> = requests.iter().map(|requests| requests.lock().len()).collect();
+            assert_eq!(received, [1, 0]);
+            // It could be the proxy, so it's checked right away.
+            assert_eq!(server.pool.take_due(10).len(), 1);
+        }
     }
 
     #[tokio::test]

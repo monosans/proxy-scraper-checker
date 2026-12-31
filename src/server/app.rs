@@ -94,7 +94,10 @@ impl Server {
             self.check_url()?,
             proxies,
             max_workers,
-            move |checked| server.admit(checked),
+            move |checked| {
+                let server = Arc::clone(&server);
+                async move { server.admit(checked).await }
+            },
             token,
             #[cfg(feature = "tui")]
             tokio::sync::mpsc::unbounded_channel().0,
@@ -104,22 +107,15 @@ impl Server {
 
     // Without a password, the check of a proxy that is this server works too, and
     // it would then send its clients in circles.
-    fn admit(self: &Arc<Self>, checked: CheckedProxy) {
-        let settings = &self.settings;
-        if checked.proxy.port != settings.proxy_port
-            || settings.host.is_loopback()
-            || !settings.password.is_empty()
-        {
-            self.pool.add(checked);
+    async fn admit(&self, checked: CheckedProxy) {
+        let proxy = self.pool.add(checked);
+        if self.settings.host.is_loopback() || !self.settings.password.is_empty() {
             return;
         }
-        let server = Arc::clone(self);
-        tokio::spawn(async move {
-            let patience = server.config.checking.connect_timeout;
-            if !gateway::leads_back(&checked.proxy, server.instance, patience).await {
-                server.pool.add(checked);
-            }
-        });
+        let patience = self.config.checking.connect_timeout;
+        if gateway::leads_back(&proxy, self.instance, patience).await {
+            self.pool.remove(&proxy);
+        }
     }
 
     fn check_url(&self) -> crate::Result<url::Url> {
@@ -416,35 +412,19 @@ pub mod tests {
 
     #[tokio::test]
     async fn the_gateway_stays_out_of_its_own_pool() {
-        let open_server = async |port| {
-            let mut server = empty_server(|_| {}).await;
-            let settings = &mut Arc::get_mut(&mut server).unwrap().settings;
-            settings.host = "0.0.0.0".parse().unwrap();
-            settings.proxy_port = port;
-            server
-        };
-        let admit = |server: &Arc<Server>, address| {
-            let proxy = http_proxy(address);
-            server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None });
-        };
-
+        let mut server = empty_server(|_| {}).await;
+        Arc::get_mut(&mut server).unwrap().settings.host = "0.0.0.0".parse().unwrap();
         let listener = listen("127.0.0.1".parse().unwrap(), 0, "").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = open_server(address.port()).await;
+        let itself = http_proxy(listener.local_addr().unwrap());
         tokio::spawn(gateway::serve(listener, Arc::clone(&server)));
-        admit(&server, address);
         let (stranger, _) = serve(vec![EXIT_IP_REPLY]).await;
-        let other = open_server(stranger.port()).await;
-        admit(&other, stranger);
-        timeout(Duration::from_secs(20), async {
-            while other.pool.len() == 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        sleep(Duration::from_millis(100)).await;
-        assert_eq!(server.pool.len(), 0);
+
+        for proxy in [itself, http_proxy(stranger)] {
+            server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None }).await;
+        }
+
+        assert_eq!(server.pool.len(), 1);
+        assert!(server.pool.contains(&http_proxy(stranger)));
     }
 
     #[tokio::test]

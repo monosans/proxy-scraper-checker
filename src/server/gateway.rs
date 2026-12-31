@@ -43,12 +43,13 @@ use super::{
     api,
     app::Server,
     auth::{CHALLENGE, Credentials},
-    filter::Wish,
+    filter::{Filter, Wish},
     pool::PooledProxy,
     socks5::{self, Reply},
 };
 use crate::{
     HashMap,
+    checker::resolve_for_socks4,
     proxy::{Proxy, ProxyType},
     utils::pretty_error,
 };
@@ -438,7 +439,10 @@ impl Gateway {
                         }
                         tunnel.call(destination).await?
                     }
-                    ProxyType::Socks4 => SocksV4::new(address, connector).call(destination).await?,
+                    ProxyType::Socks4 => {
+                        let destination = with_address(destination).await?;
+                        SocksV4::new(address, connector).call(destination).await?
+                    }
                     ProxyType::Socks5 => {
                         let mut socks = SocksV5::new(address, connector);
                         if let Some(auth) = auth {
@@ -532,7 +536,7 @@ impl Gateway {
     fn choose(&self, wish: &Wish, tried: &[Arc<Proxy>]) -> Option<PooledProxy> {
         let pool = &self.server.pool;
         let Some(name) = &wish.session else {
-            return pool.next(&wish.filter, tried);
+            return self.next(&wish.filter, tried);
         };
         let mut sessions = self.sessions.lock();
         if let Some(session) = sessions.get_mut(name)
@@ -542,7 +546,7 @@ impl Gateway {
             session.last_used = Instant::now();
             return Some(current);
         }
-        let next = pool.next(&wish.filter, tried)?;
+        let next = self.next(&wish.filter, tried)?;
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(name) {
             let oldest = sessions.iter().min_by_key(|(_, session)| session.last_used);
             if let Some(oldest) = oldest.map(|(name, _)| name.clone()) {
@@ -554,6 +558,14 @@ impl Gateway {
         sessions.insert(name.clone(), session);
         drop(sessions);
         Some(next)
+    }
+
+    /// SOCKS4 proxies come last. The names of sites are looked up here for them,
+    /// where the DNS server sees them and may lie about sites that are blocked.
+    fn next(&self, filter: &Filter, tried: &[Arc<Proxy>]) -> Option<PooledProxy> {
+        let pool = &self.server.pool;
+        pool.next(&Filter { takes_names: true, ..filter.clone() }, tried)
+            .or_else(|| pool.next(filter, tried))
     }
 
     fn settle(&self, wish: &Wish, proxy: &Arc<Proxy>) {
@@ -576,6 +588,17 @@ impl Gateway {
             session.proxy = Arc::clone(first);
         }
     }
+}
+
+/// The same destination by its address, or by its name if it has no IPv4 one, as
+/// a few SOCKS4 proxies take that too.
+async fn with_address(destination: Uri) -> crate::Result<Uri> {
+    let host = destination.host().unwrap_or_default().into();
+    let port = destination.port_u16().unwrap_or(80);
+    Ok(match resolve_for_socks4(host, port).await.first() {
+        Some(address) => format!("http://{address}").try_into()?,
+        None => destination,
+    })
 }
 
 /// Whether this proxy is the server itself, under an address it can't know: that
@@ -731,7 +754,7 @@ mod tests {
         server::{
             app::{
                 Server,
-                tests::{http_proxy, server_with},
+                tests::{http_proxy, server_with, socks4_proxy},
             },
             filter::Filter,
         },
@@ -1063,6 +1086,32 @@ mod tests {
             "GET https://site.test/ HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n";
         let answer = exchange(gateway, unencrypted).await;
         assert!(answer.contains("needs CONNECT"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn socks4_proxies_come_last_and_get_an_address() {
+        let (socks4, asked_for) = socks4_proxy().await;
+        let (mut proxies, _) = proxies([vec![page("a"), page("a")]]).await;
+        proxies.insert(0, socks4);
+        let gateway = gateway(&server_with(proxies).await).await;
+        let ask = async |headers: &str| {
+            let request = format!(
+                "GET http://localhost:81/ HTTP/1.1\r\nHost: x\r\n{headers}Connection: \
+                 close\r\n\r\n"
+            );
+            exchange(gateway, &request).await
+        };
+
+        assert!(ask("").await.ends_with('a'));
+        assert!(ask("").await.ends_with('a'));
+        assert_eq!(asked_for.lock().len(), 0);
+        let answer = ask(&with_username("protocol-socks4")).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert_eq!(*asked_for.lock(), ["127.0.0.1:81".parse().unwrap()]);
+
+        // The other proxy has nothing left to say.
+        assert!(ask("").await.starts_with("HTTP/1.1 200 "));
+        assert_eq!(asked_for.lock().len(), 2);
     }
 
     #[tokio::test]

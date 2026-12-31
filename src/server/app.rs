@@ -14,10 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{filter::Filter, gateway, pool::Pool};
 use crate::{
-    checker::check_each,
+    checker::{check_each, resolve_check_url},
     config::{Config, ServerConfig},
     http, ipdb, output,
-    proxy::{CheckedProxy, Proxy},
+    proxy::{CheckedProxy, Proxy, ProxyType},
     scraper::parse_saved,
     utils::{grouped, is_container, plural, pretty_error},
 };
@@ -218,15 +218,25 @@ impl Server {
     }
 
     async fn keep_checked(&self, check_url: Arc<url::Url>, tls_backend: ClientConfig) -> ! {
+        let mut check_url_addrs = Arc::new(Vec::new());
         loop {
             self.pool.wait_for_due().await;
+            let due = self.pool.take_due(self.recheck_workers());
+            if due.iter().any(|proxy| proxy.protocol == ProxyType::Socks4) {
+                let found = resolve_check_url(&check_url).await;
+                if !found.is_empty() {
+                    check_url_addrs = Arc::new(found);
+                }
+            }
             let mut checks = JoinSet::new();
-            for proxy in self.pool.take_due(self.recheck_workers()) {
+            for proxy in due {
+                let check_url_addrs = Arc::clone(&check_url_addrs);
                 let config = Arc::clone(&self.config);
                 let check_url = Arc::clone(&check_url);
                 let tls_backend = tls_backend.clone();
                 checks.spawn(async move {
-                    let result = proxy.check(&check_url, &config, &[], tls_backend).await;
+                    let result =
+                        proxy.check(&check_url, &config, &check_url_addrs, tls_backend).await;
                     (proxy, result.ok())
                 });
             }
@@ -301,16 +311,23 @@ pub mod tests {
     use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
     use compact_str::ToCompactString as _;
-    use tokio::time::{Instant, sleep, timeout};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+        time::{Instant, sleep, timeout},
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        LastUpdate, MAX_UPDATE_INTERVAL, MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, Pool, Server,
-        gateway, listen,
+        Filter, LastUpdate, MAX_UPDATE_INTERVAL, MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, Pool,
+        Server, gateway, listen,
     };
     use crate::{
         config::tests::{temp_directory, test_config},
-        http::tests::{serve, serve_then_stall},
+        http::{
+            self,
+            tests::{serve, serve_then_stall},
+        },
         proxy::{CheckedProxy, Proxy, ProxyType},
         raw_config::{Mode, RawConfig, SourceConfig},
         utils::is_container,
@@ -326,6 +343,34 @@ pub mod tests {
             port: address.port(),
             auth: None,
         }
+    }
+
+    /// A SOCKS4 proxy that, like most of them, takes no names. It answers every
+    /// request itself, and returns the addresses it was asked for.
+    pub async fn socks4_proxy() -> (Proxy, Arc<parking_lot::Mutex<Vec<SocketAddr>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked_for = Arc::<parking_lot::Mutex<Vec<_>>>::default();
+        let received = Arc::clone(&asked_for);
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut request = [0; 9];
+                client.read_exact(&mut request).await.unwrap();
+                let [4, 1, 0, port, ip @ .., 0] = request else { continue };
+                // It would name the site after this address.
+                if ip.starts_with(&[0, 0, 0]) {
+                    continue;
+                }
+                received.lock().push((ip, u16::from(port)).into());
+                client.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                let mut head = [0; 1024];
+                assert_ne!(client.read(&mut head).await.unwrap(), 0);
+                client.write_all(EXIT_IP_REPLY.as_bytes()).await.unwrap();
+            }
+        });
+        let host = "127.0.0.1".into();
+        (Proxy { protocol: ProxyType::Socks4, host, port, auth: None }, asked_for)
     }
 
     pub async fn empty_server(edit: impl FnOnce(&mut RawConfig)) -> Arc<Server> {
@@ -415,8 +460,32 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn socks4_proxies_are_checked_by_address() {
+        let check_url: url::Url = "http://localhost:81/".parse().unwrap();
+        let server = empty_server(|raw| raw.checking.check_url = Some(check_url.clone())).await;
+        let (proxy, asked_for) = socks4_proxy().await;
+
+        server.check(vec![proxy], CancellationToken::new()).await.unwrap();
+        let found = server.pool.list(&Filter::default()).pop().unwrap();
+
+        // The checks that keep it in the pool do the same.
+        server.pool.doubt(&found.proxy);
+        let tls_backend = http::build_rustls_config(http::TlsProfile::Checking).await.unwrap();
+        let checked_again = async {
+            while asked_for.lock().len() < 2 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            never = server.keep_checked(Arc::new(check_url), tls_backend) => never,
+            result = timeout(Duration::from_secs(20), checked_again) => result.unwrap(),
+        }
+        assert_eq!(*asked_for.lock(), ["127.0.0.1:81".parse().unwrap(); 2]);
+    }
+
+    #[tokio::test]
     async fn a_port_in_use_is_explained() {
-        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = taken.local_addr().unwrap();
         let error = listen(address.ip(), address.port()).await.unwrap_err();
         assert!(error.to_string().contains("change 'server.port' in config"), "{error}");

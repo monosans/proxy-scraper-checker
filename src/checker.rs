@@ -59,14 +59,16 @@ fn next_proxy(queue: &parking_lot::Mutex<Vec<Proxy>>) -> Option<Proxy> {
     proxy
 }
 
-async fn resolve_check_url(check_url: &url::Url) -> Vec<SocketAddr> {
+pub async fn resolve_check_url(check_url: &url::Url) -> Vec<SocketAddr> {
     let (Some(host), Some(port)) = (check_url.host_str(), check_url.port_or_known_default()) else {
         return Vec::new();
     };
-    let host = CompactString::new(host);
+    resolve_for_socks4(host.into(), port).await
+}
 
-    // Only SOCKS4 uses these, as it can't name a host, and it can't carry IPv6
-    // either. Every other protocol leaves resolving to the proxy.
+/// Only SOCKS4 needs this, as hardly any of its proxies take a name, and it
+/// can't carry IPv6 either. Every other protocol leaves resolving to the proxy.
+pub async fn resolve_for_socks4(host: CompactString, port: u16) -> Vec<SocketAddr> {
     let lookup = tokio::task::spawn_blocking(move || {
         (host.as_str(), port)
             .to_socket_addrs()
@@ -130,15 +132,7 @@ where
 
     let prepare = async {
         tokio::try_join!(
-            async {
-                // The server gives its proxies to programs that name the host
-                // they want, so a proxy that needs an address is no use there.
-                Ok(Arc::new(if config.server.is_some() {
-                    Vec::new()
-                } else {
-                    resolve_check_url(&check_url).await
-                }))
-            },
+            async { Ok(Arc::new(resolve_check_url(&check_url).await)) },
             http::build_rustls_config(http::TlsProfile::Checking),
         )
     };

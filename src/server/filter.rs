@@ -56,6 +56,8 @@ pub struct Filter {
     pub protocol: Option<ProxyType>,
     pub countries: Vec<Country>,
     pub max_latency: Option<Duration>,
+    /// Only proxies that look up the names of sites themselves.
+    pub takes_names: bool,
 }
 
 impl Filter {
@@ -64,6 +66,7 @@ impl Filter {
             && (self.countries.is_empty()
                 || country.is_some_and(|country| self.countries.contains(&country)))
             && self.max_latency.is_none_or(|max| latency <= max)
+            && !(self.takes_names && protocol == ProxyType::Socks4)
     }
 }
 
@@ -149,6 +152,7 @@ mod tests {
             protocol: Some(ProxyType::Socks5),
             countries: vec![country("US"), country("GB")],
             max_latency: Some(latency),
+            takes_names: false,
         };
         assert!(filter.allows(ProxyType::Socks5, us, latency));
         assert!(filter.allows(ProxyType::Socks5, Some(country("GB")), latency));

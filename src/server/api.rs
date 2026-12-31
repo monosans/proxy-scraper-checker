@@ -184,6 +184,7 @@ impl TryFrom<FilterQuery> for Filter {
                 .max_latency
                 .map(|seconds| parse_max_latency(&seconds))
                 .transpose()?,
+            takes_names: false,
         })
     }
 }

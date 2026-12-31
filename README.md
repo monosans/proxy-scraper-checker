@@ -458,6 +458,7 @@ print(requests.get("https://ipv4.icanhazip.com", proxies={"http": proxy, "https"
 - Every new connection goes out through another proxy. With `http://` sites, every request does.
 - To stay with one proxy, use `session` from the table below.
 - If a proxy fails or is slow to answer, the next one takes over by itself.
+- SOCKS4 proxies are used only if you ask for `protocol-socks4` or nothing else matches. Most of them can't look up site names, so your computer does it, and your DNS server sees which sites you open.
 - `https://` sites stay encrypted all the way, so a proxy can't read or change them. With `http://` sites it can: never send passwords there.
 
 To choose the proxies, put what you want into the username, joined with `-`.
@@ -496,7 +497,6 @@ The first four take `country`, `protocol` and `max_latency`, for example `/proxi
 - Every proxy is checked again every 30 seconds to 5 minutes, less often the longer it keeps working. The ones that keep failing are dropped.
 - The sources are read again every hour, or sooner when half of the proxies are gone.
 - The fastest and most reliable half of the proxies takes turns.
-- SOCKS4 proxies that can't look up site names are left out, as your programs would have to do it for them.
 
 ### Open it to other computers
 

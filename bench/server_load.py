@@ -75,7 +75,8 @@ async def wait_until_ready(process: subprocess.Popen[bytes] | None) -> None:
             if status["status"] == "ready":
                 break
         await asyncio.sleep(0.1)
-    if not isinstance(status, dict) or status["proxies"] != WORKING:
+    ready = {"status": "ready", "proxies": WORKING}
+    if not isinstance(status, dict) or not ready.items() <= status.items():
         sys.exit(f"the server has to find {WORKING} working proxies, it said {status}")
 
 

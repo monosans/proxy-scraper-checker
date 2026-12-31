@@ -320,8 +320,8 @@ impl Pool {
     /// Learns from a round of checks, unless it says more about our own network
     /// than about the proxies.
     pub fn finish_round(&self, results: Vec<(Arc<Proxy>, CheckResult)>) {
-        let now = Instant::now();
         let mut state = self.state.lock();
+        let now = Instant::now();
 
         if results.iter().any(|(_, result)| result.is_some()) {
             state.went_online();

@@ -14,12 +14,10 @@ use serde::ser::SerializeSeq as _;
 
 use crate::{
     config::Config,
-    ipdb,
+    ipdb::{self, IpDb, lookup},
     proxy::{CheckedProxy, PerProxyType, Proxy, ProxyAuth, ProxyType, ProxyTypeSet},
     utils::{grouped, is_container, keep_both_errors, plural, pretty_error},
 };
-
-type IpDb = maxminddb::Reader<maxminddb::Mmap>;
 
 const WRITE_BUFFER_BYTES: usize = 128 * 1024;
 
@@ -94,20 +92,6 @@ fn strip_non_english_names(city: &mut maxminddb::geoip2::City<'_>) {
     keep_english_name(&mut city.represented_country.names);
     for subdivision in &mut city.subdivisions {
         keep_english_name(&mut subdivision.names);
-    }
-}
-
-// A bad record costs one proxy its ASN or geolocation, not the whole save.
-fn lookup<'a, T>(db: &'a IpDb, addr: IpAddr) -> Option<T>
-where
-    T: serde::Deserialize<'a>,
-{
-    match db.lookup(addr).and_then(|entry| entry.decode()) {
-        Ok(record) => record,
-        Err(e) => {
-            tracing::warn!("failed to look up {addr} in IP database: {e}");
-            None
-        }
     }
 }
 

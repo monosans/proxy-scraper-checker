@@ -10,5 +10,21 @@ services:
       - proxy_scraper_checker_cache:/home/app/.cache/proxy_scraper_checker
       - ./out:/app/out
       - ./config.toml:/app/config.toml:ro
+  # Server mode: docker compose up -d server
+  server:
+    extends:
+      service: app
+    profiles:
+      - server
+    restart: unless-stopped
+    environment:
+      PROXY_SCRAPER_CHECKER_MODE: server
+      PROXY_SCRAPER_CHECKER_HOST: 0.0.0.0
+    ports:
+      # Only this computer can connect. There is no password, so think twice before
+      # removing 127.0.0.1: without it everyone who can reach this computer can.
+      # To use another port here, change the first number.
+      - "127.0.0.1:8000:8000" # API
+      - "127.0.0.1:8080:8080" # Rotating proxy
 volumes:
   proxy_scraper_checker_cache:

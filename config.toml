@@ -1,7 +1,33 @@
 #:schema ./config-schema.json
 
+# What to do when started:
+#   "once"    find working proxies, save them to files and exit
+#   "server"  keep running, keep the proxies fresh and give them out:
+#               http://127.0.0.1:8080       a rotating proxy for your browser or program
+#               http://127.0.0.1:8000/docs  an API to get proxies from
+# In Docker, start the `server` service instead of changing this.
+mode = "once"
+
 # Log why each individual proxy failed. Very verbose.
 debug = false
+
+# Only for mode = "server".
+[server]
+# Who can connect. 127.0.0.1 = only this computer. 0.0.0.0 = everyone who can reach it.
+# There is no password, so never open it to the internet. In Docker, change the ports
+# and who can connect in compose.yaml instead.
+host = "127.0.0.1"
+
+# The API.
+api_port = 8000
+
+# The rotating proxy. Every connection goes out through another working proxy.
+proxy_port = 8080
+
+# Only use proxies from these countries, e.g. ["US", "GB"]. Empty = any country. Needs
+# include_geolocation (see below). A program can also choose for itself, in the username:
+# http://country-us,gb@127.0.0.1:8080
+proxy_countries = []
 
 [output]
 # Where results are written. Ignored in Docker, which always uses the ./out volume.

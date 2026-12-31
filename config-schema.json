@@ -46,7 +46,21 @@
     }
   },
   "properties": {
+    "mode": { "enum": ["once", "server"] },
     "debug": { "type": "boolean" },
+    "server": {
+      "type": "object",
+      "properties": {
+        "host": { "type": "string", "anyOf": [{ "format": "ipv4" }, { "format": "ipv6" }] },
+        "api_port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "proxy_port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "proxy_countries": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z]{2}$" }
+        }
+      },
+      "additionalProperties": false
+    },
     "output": {
       "type": "object",
       "properties": {

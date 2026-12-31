@@ -10,7 +10,7 @@ use crate::{
     HashSet,
     config::{Config, Source},
     http::retry_broken_body,
-    parsers::proxy_matches,
+    parsers::{ProxyMatch, proxy_matches},
     proxy::{Proxy, ProxyAuth, ProxyType},
     utils::{plural, pretty_error},
 };
@@ -127,6 +127,32 @@ pub async fn scrape_all(
         .collect())
 }
 
+fn proxy_from_match(
+    proxy_match: &ProxyMatch<'_>,
+    default_protocol: ProxyType,
+) -> crate::Result<Proxy> {
+    let auth = match (proxy_match.username, proxy_match.password) {
+        (Some(username), Some(password)) => {
+            Some(Box::new(ProxyAuth { username: username.into(), password: password.into() }))
+        }
+        _ => None,
+    };
+    Ok(Proxy {
+        protocol: proxy_match.protocol.map_or(Ok(default_protocol), str::parse)?,
+        host: proxy_match.host.into(),
+        port: proxy_match.port.parse()?,
+        auth,
+    })
+}
+
+/// The proxies in a list this program saved with their protocols.
+pub fn parse_saved(text: &str) -> HashSet<Proxy> {
+    proxy_matches(text)
+        .filter(|proxy_match| proxy_match.protocol.is_some())
+        .filter_map(|proxy_match| proxy_from_match(&proxy_match, ProxyType::Http).ok())
+        .collect()
+}
+
 async fn fetch_source(
     http_client: reqwest_middleware::ClientWithMiddleware,
     source: &Source,
@@ -214,35 +240,22 @@ async fn scrape_one(
     let mut new_proxies = HashSet::new();
 
     for proxy_match in proxy_matches(&text) {
-        let protocol = match proxy_match.protocol {
-            Some(s) => s.parse()?,
-            None => proto,
-        };
+        let proxy = proxy_from_match(&proxy_match, proto)?;
 
-        if config.protocol_is_enabled(protocol) {
+        if config.protocol_is_enabled(proxy.protocol) {
             #[cfg(feature = "tui")]
-            seen_protocols.insert(protocol);
-
-            let port = proxy_match.port.parse()?;
-            let auth = match (proxy_match.username, proxy_match.password) {
-                (Some(username), Some(password)) => Some(Box::new(ProxyAuth {
-                    username: username.into(),
-                    password: password.into(),
-                })),
-                _ => None,
-            };
+            seen_protocols.insert(proxy.protocol);
 
             if proxy_match.host_cidr.as_bytes().contains(&b'/')
                 && let Ok(ipv4_net) = proxy_match.host_cidr.parse::<ipnet::Ipv4Net>()
             {
                 new_proxies.extend(ipv4_net.hosts().map(move |host_ip| Proxy {
-                    protocol,
                     host: host_ip.to_compact_string(),
-                    port,
-                    auth: auth.clone(),
+                    auth: proxy.auth.clone(),
+                    ..proxy
                 }));
             } else {
-                new_proxies.insert(Proxy { protocol, host: proxy_match.host.into(), port, auth });
+                new_proxies.insert(proxy);
             }
 
             // Checked after inserting, so duplicates and CIDR ranges count as
@@ -295,7 +308,7 @@ mod tests {
     use compact_str::CompactString;
     use tokio_util::sync::CancellationToken;
 
-    use super::{Proxy, scrape_all};
+    use super::{Proxy, parse_saved, scrape_all};
     use crate::{
         config::{
             Source,
@@ -609,5 +622,15 @@ mod tests {
         assert_eq!(scrape("limit-at", text, 2).await.len(), 2);
         assert_eq!(scrape("limit-over", text, 1).await.len(), 0);
         assert_eq!(scrape("limit-cidr", "1.1.1.0/30:80", 1).await.len(), 0);
+    }
+
+    #[test]
+    fn a_saved_list_reads_back() {
+        let saved = "http://1.2.3.4:80\nsocks4://5.6.7.8:1080\nsocks5://user:pass@9.9.9.9:1081\n";
+        let mut lines: Vec<_> =
+            parse_saved(saved).iter().map(|proxy| proxy.to_compact_string(true)).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, saved.lines().collect::<Vec<_>>());
+        assert!(parse_saved("1.2.3.4:80\nhttp://1.2.3.4:99999\n").is_empty());
     }
 }

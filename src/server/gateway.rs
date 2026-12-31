@@ -1,0 +1,1005 @@
+//! The rotating proxy: an HTTP and SOCKS5 proxy on one port, which sends every
+//! connection through another proxy of the pool.
+//!
+//! Free proxies are slow and fail a lot, and a client shouldn't notice. So the
+//! next proxy is tried as soon as one fails or takes longer than usual, and the
+//! first to deliver an answer wins.
+
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use color_eyre::eyre::{OptionExt as _, WrapErr as _, eyre};
+use compact_str::{CompactString, format_compact};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    header::{
+        CONNECTION, CONTENT_TYPE, EXPECT, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE,
+        TRAILER, TRANSFER_ENCODING, UPGRADE,
+    },
+    uri::Scheme,
+};
+use http_body_util::{Either, Empty, Full};
+use hyper::{
+    body::{Body as _, Bytes, Incoming},
+    service::service_fn,
+};
+use hyper_util::{
+    client::legacy::connect::{
+        HttpConnector,
+        proxy::{SocksV4, SocksV5, Tunnel},
+    },
+    rt::{TokioIo, TokioTimer},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::{Instant, sleep, timeout},
+};
+use tower_service::Service as _;
+
+use super::{
+    app::Server,
+    filter::Wish,
+    pool::PooledProxy,
+    socks5::{self, Reply},
+};
+use crate::{
+    HashMap,
+    proxy::{Proxy, ProxyType},
+    utils::pretty_error,
+};
+
+// With the better half of the pool to choose from, this many failures in a row
+// mean that the site is the problem.
+const MAX_ATTEMPTS: usize = 8;
+const MAX_ATTEMPTS_AT_ONCE: usize = 3;
+// How long an attempt is alone before the next one joins it: as long as this
+// proxy usually takes, within these limits.
+const MIN_HEAD_START: Duration = Duration::from_millis(250);
+const MAX_HEAD_START: Duration = Duration::from_secs(2);
+
+// How long clients wait for the first proxies after a start.
+const WARM_UP: Duration = Duration::from_secs(30);
+// How long a client may take to say what it wants.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+// In most protocols the client speaks first, and at once.
+const FIRST_WORDS_TIMEOUT: Duration = Duration::from_millis(500);
+// Some pages take long, and only the client knows how long is too long.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+// Proxies vanish without closing their connections.
+const KEEP_ALIVE: Duration = Duration::from_secs(60);
+
+const SESSION_LIFETIME: Duration = Duration::from_mins(30);
+const MAX_SESSIONS: usize = 10_000;
+
+const TLS_HANDSHAKE: u8 = 22;
+const TLS_ALERT: u8 = 21;
+const TLS_HEADER_BYTES: usize = 5;
+const TLS_MESSAGE_HEADER_BYTES: usize = 4;
+const MAX_TLS_RECORD_BYTES: usize = 16 * 1024;
+
+type Body = Either<Incoming, Full<Bytes>>;
+
+struct Session {
+    proxy: Arc<Proxy>,
+    last_used: Instant,
+}
+
+struct Gateway {
+    server: Arc<Server>,
+    connector: HttpConnector,
+    sessions: parking_lot::Mutex<HashMap<CompactString, Session>>,
+}
+
+/// What a client sends first.
+enum FirstWords {
+    /// Safe to send through one proxy after another: until it is answered,
+    /// nothing has happened on the site.
+    ClientHello(Bytes),
+    Other(Bytes),
+}
+
+pub async fn serve(listener: TcpListener, server: Arc<Server>) -> ! {
+    let mut connector = HttpConnector::new();
+    connector.set_nodelay(true);
+    connector.set_keepalive(Some(KEEP_ALIVE));
+    connector.set_connect_timeout(Some(server.config.checking.connect_timeout));
+    let gateway = Arc::new(Gateway { server, connector, sessions: parking_lot::Mutex::default() });
+
+    loop {
+        match listener.accept().await {
+            Ok((client, address)) => {
+                tokio::spawn(Arc::clone(&gateway).handle(client, address));
+            }
+            Err(e) => {
+                tracing::warn!("failed to accept a connection: {e}");
+                // It could be out of file descriptors, which takes time to pass.
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+impl Gateway {
+    async fn handle(self: Arc<Self>, client: TcpStream, address: SocketAddr) {
+        drop(client.set_nodelay(true));
+        let mut first_byte = [0];
+        let result = match timeout(CLIENT_TIMEOUT, client.peek(&mut first_byte)).await {
+            Ok(Ok(1..)) if first_byte == [socks5::VERSION] => self.handle_socks5(client).await,
+            Ok(Ok(1..)) => self.handle_http(client).await,
+            // It left without a word, as browsers do with spare connections.
+            _ => return,
+        };
+        if let Err(e) = result {
+            tracing::debug!("client {address}: {}", pretty_error(&e));
+        }
+    }
+
+    async fn handle_socks5(self: Arc<Self>, mut client: TcpStream) -> crate::Result<()> {
+        let (destination, wish) = timeout(CLIENT_TIMEOUT, async {
+            let username = socks5::read_username(&mut client).await?;
+            let wish = self.parse_wish(username.as_deref().unwrap_or_default());
+            if let Err(e) = &wish {
+                tracing::warn!("{}", pretty_error(e));
+            }
+            if username.is_some() {
+                socks5::answer_username(&mut client, wish.is_ok()).await?;
+            }
+            let wish = wish?;
+            crate::Result::Ok((socks5::read_destination(&mut client).await?, wish))
+        })
+        .await??;
+
+        if let Err(e) = self.wait_for_proxies(&wish).await {
+            socks5::reply(&mut client, Reply::GeneralFailure).await?;
+            tracing::warn!("{destination}: {}", pretty_error(&e));
+            return Ok(());
+        }
+        socks5::reply(&mut client, Reply::Succeeded).await?;
+        self.tunnel(client, destination, &wish).await
+    }
+
+    async fn handle_http(self: Arc<Self>, client: TcpStream) -> crate::Result<()> {
+        let service = service_fn(move |request| {
+            let gateway = Arc::clone(&self);
+            async move { Ok::<_, Infallible>(gateway.answer(request).await) }
+        });
+        hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(CLIENT_TIMEOUT)
+            .preserve_header_case(true)
+            .serve_connection(TokioIo::new(client), service)
+            .with_upgrades()
+            .await?;
+        Ok(())
+    }
+
+    async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
+        if request.uri().host().is_none_or(str::is_empty) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "This is a proxy, not a website. Enter this address as an HTTP or SOCKS5 proxy in \
+                 your browser or program.",
+            );
+        }
+        let wish = match username(request.headers()).and_then(|name| self.parse_wish(&name)) {
+            Ok(wish) => wish,
+            Err(e) => {
+                tracing::warn!("{}", pretty_error(&e));
+                return error_response(StatusCode::BAD_REQUEST, &pretty_error(&e));
+            }
+        };
+        if let Err(e) = self.wait_for_proxies(&wish).await {
+            tracing::warn!("{}: {}", shown(request.uri()), pretty_error(&e));
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, &pretty_error(&e));
+        }
+
+        if request.method() == Method::CONNECT {
+            let destination = request.uri().clone();
+            if destination.port().is_none() {
+                return error_response(StatusCode::BAD_REQUEST, "CONNECT needs a port");
+            }
+            tokio::spawn(async move {
+                let result = match hyper::upgrade::on(request).await {
+                    Ok(client) => self.tunnel(TokioIo::new(client), destination, &wish).await,
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = result {
+                    tracing::debug!("{}", pretty_error(&e));
+                }
+            });
+            return Response::new(Either::Right(Full::default()));
+        }
+
+        if request.uri().scheme() != Some(&Scheme::HTTP) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Only http:// can be asked for directly, everything else needs CONNECT",
+            );
+        }
+        let destination = shown(request.uri());
+        self.forward(request, &wish).await.unwrap_or_else(|e| {
+            tracing::warn!("{destination}: {}", pretty_error(&e));
+            error_response(StatusCode::BAD_GATEWAY, &pretty_error(&e))
+        })
+    }
+
+    fn parse_wish(&self, username: &str) -> crate::Result<Wish> {
+        let default_countries = self
+            .server
+            .config
+            .server
+            .as_ref()
+            .map_or_else(Default::default, |server| server.proxy_countries.as_slice());
+        Wish::parse(username, default_countries)
+    }
+
+    async fn wait_for_proxies(&self, wish: &Wish) -> crate::Result<()> {
+        let pool = &self.server.pool;
+        let started = Instant::now();
+        while !pool.has(&wish.filter) {
+            if !self.server.is_starting() || started.elapsed() > WARM_UP {
+                return Err(if pool.len() == 0 {
+                    eyre!("no working proxies yet, try again soon")
+                } else {
+                    eyre!("no working proxy matches")
+                });
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        Ok(())
+    }
+
+    /// Connects a client that was told it's already connected, so failing means
+    /// hanging up on it.
+    async fn tunnel<C>(&self, mut client: C, destination: Uri, wish: &Wish) -> crate::Result<()>
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+    {
+        let first_words = read_first_words(&mut client).await?;
+        let connected = match first_words {
+            FirstWords::ClientHello(hello) => self.connect_tls(&destination, hello, wish).await,
+            FirstWords::Other(words) => self.connect(&destination, words, wish).await,
+        };
+        let (mut upstream, reply) = match connected {
+            Ok(connected) => connected,
+            Err(e) => {
+                tracing::warn!("{destination}: {}", pretty_error(&e));
+                return Ok(());
+            }
+        };
+        client.write_all(&reply).await?;
+        drop(reply);
+        copy_bidirectional(&mut client, &mut upstream).await?;
+        Ok(())
+    }
+
+    /// Returns a connection on which the site has answered, and that answer.
+    async fn connect_tls(
+        &self,
+        destination: &Uri,
+        hello: Bytes,
+        wish: &Wish,
+    ) -> crate::Result<(TcpStream, Bytes)> {
+        let answer_timeout = self.server.config.checking.timeout;
+        let (proxy, connected) = self
+            .race(destination, wish, |proxy| {
+                let stream = self.open(&proxy, Some(destination.clone()));
+                let hello = hello.clone();
+                async move {
+                    let mut stream = stream.await?;
+                    timeout(answer_timeout, async {
+                        stream.write_all(&hello).await?;
+                        drop(hello);
+                        let mut answer = vec![0; MAX_TLS_RECORD_BYTES];
+                        let length = stream.read(&mut answer).await?;
+                        answer.truncate(length);
+                        match answer.first() {
+                            Some(&(TLS_HANDSHAKE | TLS_ALERT)) => Ok((stream, answer.into())),
+                            Some(_) => Err(eyre!("answered with something other than TLS")),
+                            None => Err(eyre!("hung up instead of answering")),
+                        }
+                    })
+                    .await?
+                }
+            })
+            .await?;
+        self.server.pool.report(&proxy, true);
+        Ok(connected)
+    }
+
+    /// Returns a connection to the site as far as the proxy knows, with what
+    /// the client said first already sent.
+    async fn connect(
+        &self,
+        destination: &Uri,
+        words: Bytes,
+        wish: &Wish,
+    ) -> crate::Result<(TcpStream, Bytes)> {
+        let (_, mut stream) = self
+            .race(destination, wish, |proxy| self.open(&proxy, Some(destination.clone())))
+            .await?;
+        stream.write_all(&words).await?;
+        Ok((stream, Bytes::new()))
+    }
+
+    async fn forward(
+        &self,
+        request: Request<Incoming>,
+        wish: &Wish,
+    ) -> crate::Result<Response<Body>> {
+        let (mut head, body) = request.into_parts();
+        let destination = head.uri.clone();
+        remove_connection_headers(&mut head.headers);
+        head.headers.remove(EXPECT);
+        head.headers.insert(HOST, HeaderValue::from_str(&shown(&destination))?);
+
+        // An HTTP proxy fetches the page itself. Not all of them connect to
+        // port 80 when asked to.
+        let open = |proxy: &Proxy| {
+            let tunnel = (proxy.protocol != ProxyType::Http).then(|| destination.clone());
+            self.open(proxy, tunnel)
+        };
+
+        if !(head.method.is_safe() && body.is_end_stream()) {
+            // The site may act on it, so it must not get it twice.
+            let (proxy, stream) = self.race(&destination, wish, |proxy| open(&proxy)).await?;
+            let request = Request::from_parts(prepare(head, &proxy)?, body);
+            return send(stream, request).await;
+        }
+
+        // Shown if every proxy gets one, as then it comes from the site.
+        let refusal = Arc::new(parking_lot::Mutex::new(None));
+        let raced = self
+            .race(&destination, wish, |proxy| {
+                let stream = open(&proxy);
+                let head = prepare(head.clone(), &proxy);
+                let refusal = Arc::clone(&refusal);
+                async move {
+                    let request = Request::from_parts(head?, Empty::<Bytes>::new());
+                    let response =
+                        timeout(RESPONSE_TIMEOUT, send(stream.await?, request)).await??;
+                    let status = response.status();
+                    match status {
+                        StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+                            Err(eyre!("the proxy wants a password"))
+                        }
+                        StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT => {
+                            *refusal.lock() = Some(response);
+                            Err(eyre!("answered {status}"))
+                        }
+                        _ => Ok(response),
+                    }
+                }
+            })
+            .await;
+        match raced {
+            Ok((proxy, response)) => {
+                self.server.pool.report(&proxy, true);
+                Ok(response)
+            }
+            Err(e) => refusal.lock().take().ok_or(e),
+        }
+    }
+
+    /// Connects to the proxy, and through it to the destination if there is
+    /// one.
+    fn open(
+        &self,
+        proxy: &Proxy,
+        destination: Option<Uri>,
+    ) -> impl Future<Output = crate::Result<TcpStream>> + Send + use<> {
+        let mut connector = self.connector.clone();
+        let address = Uri::try_from(format!("http://{}:{}", proxy.host, proxy.port));
+        let protocol = proxy.protocol;
+        let auth = proxy.auth.clone();
+        let connect_timeout = self.server.config.checking.connect_timeout;
+        async move {
+            let address = address?;
+            let stream = timeout(connect_timeout, async {
+                let Some(destination) = destination else {
+                    return crate::Result::Ok(connector.call(address).await?);
+                };
+                Ok(match protocol {
+                    ProxyType::Http => {
+                        let mut tunnel = Tunnel::new(address, connector);
+                        if let Some(auth) = auth {
+                            tunnel = tunnel.with_auth(basic_auth(&auth.username, &auth.password)?);
+                        }
+                        tunnel.call(destination).await?
+                    }
+                    ProxyType::Socks4 => SocksV4::new(address, connector).call(destination).await?,
+                    ProxyType::Socks5 => {
+                        let mut socks = SocksV5::new(address, connector);
+                        if let Some(auth) = auth {
+                            socks = socks.with_auth(auth.username.into(), auth.password.into());
+                        }
+                        socks.call(destination).await?
+                    }
+                })
+            })
+            .await
+            .wrap_err("took too long to connect")??;
+            Ok(stream.into_inner())
+        }
+    }
+
+    /// Makes attempts through different proxies until one of them succeeds.
+    async fn race<T, F, Fut>(
+        &self,
+        destination: &Uri,
+        wish: &Wish,
+        attempt: F,
+    ) -> crate::Result<(Arc<Proxy>, T)>
+    where
+        T: Send + 'static,
+        F: Fn(Arc<Proxy>) -> Fut,
+        Fut: Future<Output = crate::Result<T>> + Send + 'static,
+    {
+        let pool = &self.server.pool;
+        let mut attempts = JoinSet::new();
+        let mut tried = Vec::new();
+        let mut failed: Vec<Arc<Proxy>> = Vec::new();
+
+        loop {
+            let mut head_start = None;
+            if tried.len() < MAX_ATTEMPTS && attempts.len() < MAX_ATTEMPTS_AT_ONCE {
+                let pinned = if tried.is_empty() { self.pinned(wish) } else { None };
+                // Only a failure moves a session to another proxy.
+                let is_pinned = pinned.is_some();
+                if let Some(next) = pinned.or_else(|| pool.next(&wish.filter, &tried)) {
+                    let PooledProxy { proxy, latency, .. } = next;
+                    head_start =
+                        (!is_pinned).then(|| latency.clamp(MIN_HEAD_START, MAX_HEAD_START));
+                    tried.push(Arc::clone(&proxy));
+                    let attempt = attempt(Arc::clone(&proxy));
+                    attempts.spawn(async move { (proxy, attempt.await) });
+                }
+            }
+
+            let result = tokio::select! {
+                result = attempts.join_next() => result,
+                () = sleep(head_start.unwrap_or_default()), if head_start.is_some() => continue,
+            };
+            match result {
+                Some(Ok((proxy, Ok(value)))) => {
+                    // Through this proxy it works, so the others are to blame.
+                    // An IPv6 address is more than many of them can handle.
+                    if !destination.host().is_some_and(|host| host.starts_with('[')) {
+                        for proxy in failed {
+                            pool.report(&proxy, false);
+                        }
+                    }
+                    self.pin(wish, &proxy);
+                    return Ok((proxy, value));
+                }
+                Some(Ok((proxy, Err(e)))) => {
+                    tracing::debug!(
+                        "{} through {}: {}",
+                        shown(destination),
+                        proxy.to_compact_string(true),
+                        pretty_error(&e)
+                    );
+                    failed.push(proxy);
+                }
+                Some(Err(e)) => return Err(e.into()),
+                None => break,
+            }
+        }
+
+        if tried.is_empty() {
+            return Err(eyre!("no working proxy matches"));
+        }
+        // It can be the site or our own network just as well.
+        for proxy in &failed {
+            pool.doubt(proxy);
+        }
+        Err(eyre!("tried {} proxies, and none got an answer", tried.len()))
+    }
+
+    fn pinned(&self, wish: &Wish) -> Option<PooledProxy> {
+        let session = wish.session.as_ref()?;
+        let proxy = self.sessions.lock().get(session).map(|session| Arc::clone(&session.proxy))?;
+        self.server.pool.get(&proxy, &wish.filter)
+    }
+
+    fn pin(&self, wish: &Wish, proxy: &Arc<Proxy>) {
+        let Some(session) = &wish.session else {
+            return;
+        };
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock();
+        if sessions.len() >= MAX_SESSIONS {
+            sessions.retain(|_, session| {
+                now.saturating_duration_since(session.last_used) < SESSION_LIFETIME
+            });
+        }
+        sessions.insert(session.clone(), Session { proxy: Arc::clone(proxy), last_used: now });
+    }
+}
+
+/// Reads until it's clear whether this is the start of a TLS connection.
+async fn read_first_words<C>(client: &mut C) -> crate::Result<FirstWords>
+where
+    C: AsyncRead + Unpin,
+{
+    let mut words = Vec::with_capacity(4096);
+    let is_hello = timeout(FIRST_WORDS_TIMEOUT, async {
+        loop {
+            if let Some(is_hello) = is_client_hello(&words) {
+                return Ok(is_hello);
+            }
+            if client.read_buf(&mut words).await? == 0 {
+                return crate::Result::Ok(false);
+            }
+        }
+    })
+    .await;
+    let is_hello = match is_hello {
+        Ok(is_hello) => is_hello?,
+        Err(_) => false,
+    };
+    let words = Bytes::from(words);
+    Ok(if is_hello { FirstWords::ClientHello(words) } else { FirstWords::Other(words) })
+}
+
+/// Whether it's a whole `ClientHello`, once there is enough to tell.
+fn is_client_hello(words: &[u8]) -> Option<bool> {
+    let Some((&[record_type, _, _, high, low], message)) =
+        words.split_first_chunk::<TLS_HEADER_BYTES>()
+    else {
+        return words.first().is_some_and(|&first| first != TLS_HANDSHAKE).then_some(false);
+    };
+    let record_bytes = (usize::from(high) << 8_u32) | usize::from(low);
+    if record_type != TLS_HANDSHAKE || record_bytes > MAX_TLS_RECORD_BYTES {
+        return Some(false);
+    }
+    let &[_, high, middle, low] = message.first_chunk::<TLS_MESSAGE_HEADER_BYTES>()?;
+    let message_bytes =
+        (usize::from(high) << 16_u32) | (usize::from(middle) << 8_u32) | usize::from(low);
+    // Split over several records, it isn't worth putting back together.
+    if message_bytes.saturating_add(TLS_MESSAGE_HEADER_BYTES) > record_bytes {
+        return Some(false);
+    }
+    (message.len() >= record_bytes).then_some(true)
+}
+
+fn username(headers: &HeaderMap) -> crate::Result<String> {
+    let Some(header) = headers.get(PROXY_AUTHORIZATION) else {
+        return Ok(String::new());
+    };
+    let decoded = header
+        .to_str()
+        .ok()
+        .and_then(|header| header.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+        .and_then(|(_, credentials)| BASE64_STANDARD.decode(credentials.trim()).ok())
+        .and_then(|credentials| String::from_utf8(credentials).ok())
+        .ok_or_eyre("Proxy-Authorization is not valid Basic authentication")?;
+    Ok(decoded.split_once(':').map_or(decoded.as_str(), |(username, _)| username).to_owned())
+}
+
+fn basic_auth(username: &str, password: &str) -> crate::Result<HeaderValue> {
+    let credentials = BASE64_STANDARD.encode(format_compact!("{username}:{password}"));
+    Ok(HeaderValue::try_from(format!("Basic {credentials}"))?)
+}
+
+/// The host and the port, without the path and the password, which are nobody's
+/// business in the logs.
+fn shown(destination: &Uri) -> CompactString {
+    let host = destination.host().unwrap_or_default();
+    destination.port().map_or_else(|| host.into(), |port| format_compact!("{host}:{port}"))
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response<Body> {
+    let mut response = Response::new(Either::Right(Full::from(format!("{message}\n"))));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    response
+}
+
+/// Removes what is meant for the next hop only.
+fn remove_connection_headers(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| name.trim().parse().ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [
+        CONNECTION,
+        PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION,
+        TE,
+        TRAILER,
+        TRANSFER_ENCODING,
+        UPGRADE,
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+    ] {
+        headers.remove(name);
+    }
+}
+
+fn prepare(mut head: http::request::Parts, proxy: &Proxy) -> crate::Result<http::request::Parts> {
+    if proxy.protocol == ProxyType::Http {
+        if let Some(auth) = &proxy.auth {
+            head.headers.insert(PROXY_AUTHORIZATION, basic_auth(&auth.username, &auth.password)?);
+        }
+    } else {
+        head.uri = head.uri.path_and_query().map_or_else(Uri::default, |path| path.clone().into());
+    }
+    Ok(head)
+}
+
+async fn send<B>(stream: TcpStream, request: Request<B>) -> crate::Result<Response<Body>>
+where
+    B: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
+        + Send
+        + Unpin
+        + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .handshake(TokioIo::new(stream))
+        .await?;
+    tokio::spawn(connection);
+    let mut response = sender.send_request(request).await?;
+    remove_connection_headers(response.headers_mut());
+    Ok(response.map(Either::Left))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::{TcpListener, TcpStream},
+        time::{Instant, timeout},
+    };
+
+    use super::{Bytes, is_client_hello, serve};
+    use crate::{
+        http::tests::{Requests, serve as serve_replies, serve_then_stall},
+        proxy::Proxy,
+        server::{
+            app::{
+                Server,
+                tests::{http_proxy, server_with},
+            },
+            filter::Filter,
+        },
+        utils::tests::capture_logs,
+    };
+
+    const HANG_UP: &str = "";
+    const UNAVAILABLE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 6\r\nConnection: close\r\n\r\nclosed";
+    const WANTS_PASSWORD: &str = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: \
+                                  0\r\nConnection: close\r\n\r\n";
+    // A record with a message of four bytes.
+    const CLIENT_HELLO: &[u8] = &[22, 3, 1, 0, 8, 1, 0, 0, 4, 1, 2, 3, 4];
+    const SERVER_HELLO: &[u8] = &[22, 3, 3, 0, 1, 2];
+
+    fn page(text: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        )
+    }
+
+    // Proxies that answer one connection per reply each.
+    async fn proxies<const N: usize>(replies: [Vec<String>; N]) -> (Vec<Proxy>, Vec<Requests>) {
+        let mut proxies = Vec::new();
+        let mut requests = Vec::new();
+        for replies in replies {
+            let (address, received) = serve_replies(replies).await;
+            proxies.push(http_proxy(address));
+            requests.push(received);
+        }
+        (proxies, requests)
+    }
+
+    // A proxy that opens every tunnel, and answers what comes through itself.
+    async fn tunnel_proxy(answer: &'static [u8]) -> (Proxy, Requests) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Requests::default();
+        let received = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let head = read_head(&mut client).await;
+                received.lock().push(head);
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let mut words = [0; 64];
+                let length = client.read(&mut words).await.unwrap();
+                received.lock().push(format!("{:?}", words.get(..length).unwrap()));
+                client.write_all(answer).await.unwrap();
+            }
+        });
+        (http_proxy(address), requests)
+    }
+
+    async fn read_head(stream: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    async fn gateway(server: &Arc<Server>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Arc::clone(server)));
+        address
+    }
+
+    // The whole answer to a request that asks for the connection to be closed.
+    async fn exchange(gateway: SocketAddr, request: &str) -> String {
+        let mut client = TcpStream::connect(gateway).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        timeout(Duration::from_secs(20), client.read_to_string(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        answer
+    }
+
+    async fn get(gateway: SocketAddr, headers: &str) -> String {
+        let request = format!(
+            "GET http://site.test/page HTTP/1.1\r\nHost: x\r\n{headers}Connection: close\r\n\r\n"
+        );
+        exchange(gateway, &request).await
+    }
+
+    fn with_username(username: &str) -> String {
+        use base64::Engine as _;
+        let credentials = base64::prelude::BASE64_STANDARD.encode(format!("{username}:whatever"));
+        format!("Proxy-Authorization: Basic {credentials}\r\n")
+    }
+
+    // In the order the proxies were given in.
+    fn reliabilities(server: &Server, proxies: &[u16]) -> Vec<f64> {
+        let list = server.pool.list(&Filter::default());
+        proxies
+            .iter()
+            .map(|&port| list.iter().find(|pooled| pooled.proxy.port == port).unwrap().reliability)
+            .collect()
+    }
+
+    fn ports(proxies: &[Proxy]) -> Vec<u16> {
+        proxies.iter().map(|proxy| proxy.port).collect()
+    }
+
+    #[tokio::test]
+    async fn another_proxy_takes_over_from_one_that_fails() {
+        let (proxies, requests) = proxies([
+            vec![HANG_UP.into()],
+            vec![WANTS_PASSWORD.into()],
+            vec![UNAVAILABLE.into()],
+            vec![page("hello")],
+        ])
+        .await;
+        let ports = ports(&proxies);
+        let server = server_with(proxies).await;
+
+        let answer = get(gateway(&server).await, "").await;
+
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nhello"), "{answer}");
+        assert!(requests.iter().all(|requests| requests.lock().len() == 1));
+        let reliabilities = reliabilities(&server, &ports);
+        let (last, failed) = reliabilities.split_last().unwrap();
+        assert!(*last > 0.5_f64, "{reliabilities:?}");
+        assert!(failed.iter().all(|&reliability| reliability < 0.5_f64), "{reliabilities:?}");
+    }
+
+    #[tokio::test]
+    async fn a_slow_proxy_is_overtaken_and_not_blamed() {
+        let (slow, _held) = serve_then_stall("").await;
+        let (fast, _) = serve_replies(vec![page("fast")]).await;
+        let server = server_with(vec![http_proxy(slow), http_proxy(fast)]).await;
+        let started = Instant::now();
+
+        let answer = get(gateway(&server).await, "").await;
+
+        assert!(answer.ends_with("fast"), "{answer}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(reliabilities(&server, &[slow.port()]), [0.5_f64]);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_changes_something_is_sent_once() {
+        let (proxies, requests) = proxies([vec![HANG_UP.into()], vec![page("again")]]).await;
+        let server = server_with(proxies).await;
+
+        let answer = exchange(
+            gateway(&server).await,
+            "POST http://site.test/pay HTTP/1.1\r\nHost: site.test\r\nContent-Length: \
+             0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+        let received: Vec<_> = requests.iter().map(|requests| requests.lock().len()).collect();
+        assert_eq!(received, [1, 0]);
+    }
+
+    #[tokio::test]
+    async fn an_error_every_proxy_gets_is_shown_as_the_site_sent_it() {
+        let (proxies, _) = proxies([vec![UNAVAILABLE.into()], vec![UNAVAILABLE.into()]]).await;
+        let ports = ports(&proxies);
+        let server = server_with(proxies).await;
+
+        let answer = get(gateway(&server).await, "").await;
+
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.ends_with("closed"), "{answer}");
+        // Whose fault it was is for the checks to find out, and right away.
+        assert_eq!(reliabilities(&server, &ports), [0.5_f64, 0.5_f64]);
+        assert_eq!(server.pool.take_due(10).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_site_sees_the_request_without_what_was_meant_for_us() {
+        let logs = capture_logs();
+        let (proxies, requests) = proxies([vec![page("")]]).await;
+        let server = server_with(proxies).await;
+
+        let request = format!(
+            "GET http://me:secret@site.test:81/page?q=private HTTP/1.1\r\nHost: x\r\nX-Kept: \
+             1\r\nX-Hop: 1\r\n{}Proxy-Connection: close\r\nConnection: close, X-Hop\r\n\r\n",
+            with_username("session-a")
+        );
+        exchange(gateway(&server).await, &request).await;
+
+        let head = requests.first().unwrap().lock().pop().unwrap();
+        assert!(head.contains("\r\nX-Kept: 1\r\n"), "{head}");
+        let lowercase = head.to_ascii_lowercase();
+        assert!(lowercase.contains("\r\nhost: site.test:81\r\n"), "{head}");
+        for removed in ["proxy-", "x-hop", "connection:"] {
+            assert!(!lowercase.contains(removed), "{head}");
+        }
+        let logs = logs.text();
+        assert!(!logs.contains("secret") && !logs.contains("private"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn a_session_stays_with_its_proxy() {
+        let (proxies, _) = proxies([
+            vec![page("a"), page("a"), page("a"), page("a")],
+            vec![page("b"), page("b"), page("b")],
+        ])
+        .await;
+        let gateway = gateway(&server_with(proxies).await).await;
+        let session = with_username("session-anna");
+
+        let mut answers = Vec::new();
+        for headers in ["", "", &session, "", &session, &session] {
+            answers.push(get(gateway, headers).await.pop().unwrap());
+        }
+        // Without a session they take turns: a, b, then anna gets a.
+        assert_eq!(answers, ['a', 'b', 'a', 'b', 'a', 'a']);
+    }
+
+    #[tokio::test]
+    async fn a_session_moves_on_when_its_proxy_fails() {
+        let (proxies, _) =
+            proxies([vec![page("a"), HANG_UP.into()], vec![page("b"), page("b")]]).await;
+        let gateway = gateway(&server_with(proxies).await).await;
+        let session = with_username("session-anna");
+        let mut answers = Vec::new();
+        for _ in 0..3_u8 {
+            answers.push(get(gateway, &session).await.pop().unwrap());
+        }
+        assert_eq!(answers, ['a', 'b', 'b']);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_done_is_explained() {
+        let (proxies, _) = proxies([vec![]]).await;
+        let gateway = gateway(&server_with(proxies).await).await;
+
+        let answer = get(gateway, &with_username("country-de")).await;
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.ends_with("no working proxy matches\n"), "{answer}");
+
+        let answer = get(gateway, &with_username("contry-de")).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+        assert!(answer.contains("unknown 'contry'"), "{answer}");
+
+        let opened = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        let answer = exchange(gateway, opened).await;
+        assert!(answer.contains("This is a proxy, not a website."), "{answer}");
+
+        let unencrypted =
+            "GET https://site.test/ HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n";
+        let answer = exchange(gateway, unencrypted).await;
+        assert!(answer.contains("needs CONNECT"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_answers_for_the_site_is_replaced() {
+        let (liar, _) = tunnel_proxy(b"HTTP/1.1 200 OK\r\n\r\nBuy a proxy!").await;
+        let (honest, requests) = tunnel_proxy(SERVER_HELLO).await;
+        let ports = [liar.port, honest.port];
+        let server = server_with(vec![liar, honest]).await;
+
+        let mut client = TcpStream::connect(gateway(&server).await).await.unwrap();
+        client.write_all(b"CONNECT site.test:443 HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        client.write_all(CLIENT_HELLO).await.unwrap();
+        let mut answer = [0; SERVER_HELLO.len()];
+        timeout(Duration::from_secs(20), client.read_exact(&mut answer)).await.unwrap().unwrap();
+
+        assert_eq!(answer, SERVER_HELLO);
+        let requests = requests.lock();
+        assert!(requests.first().unwrap().starts_with("CONNECT site.test:443 HTTP/1.1\r\n"));
+        assert_eq!(*requests.get(1).unwrap(), format!("{CLIENT_HELLO:?}"));
+        drop(requests);
+        assert!(reliabilities(&server, &[ports[0]]) < [0.5_f64].into());
+        assert!(reliabilities(&server, &[ports[1]]) > [0.5_f64].into());
+    }
+
+    #[tokio::test]
+    async fn socks5_clients_are_served_on_the_same_port() {
+        let (proxy, requests) = tunnel_proxy(b"pong").await;
+        let gateway = gateway(&server_with(vec![proxy]).await).await;
+        let request = b"\x05\x01\x00\x03\x09site.test\x00\x50";
+
+        let mut client = TcpStream::connect(gateway).await.unwrap();
+        client.write_all(b"\x05\x01\x00").await.unwrap();
+        let mut accepted = [0; 2];
+        client.read_exact(&mut accepted).await.unwrap();
+        assert_eq!(accepted, [5, 0]);
+        client.write_all(request).await.unwrap();
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        client.write_all(b"ping").await.unwrap();
+        let mut answer = [0; 4];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"pong");
+        assert_eq!(*requests.lock().get(1).unwrap(), format!("{:?}", b"ping"));
+
+        // A mistyped username is refused like a wrong password.
+        let mut client = TcpStream::connect(gateway).await.unwrap();
+        client.write_all(b"\x05\x01\x02\x01\x09contry-us\x00").await.unwrap();
+        let mut refused = [0; 4];
+        client.read_exact(&mut refused).await.unwrap();
+        assert_eq!(refused, [5, 2, 1, 1]);
+    }
+
+    #[test]
+    fn a_whole_client_hello_is_told_from_everything_else() {
+        let mut part = CLIENT_HELLO;
+        while let Some((_, shorter)) = part.split_last() {
+            part = shorter;
+            assert_eq!(is_client_hello(part), None, "{part:?}");
+        }
+        assert_eq!(is_client_hello(CLIENT_HELLO), Some(true));
+        let with_more: Bytes = [CLIENT_HELLO, b"early data"].concat().into();
+        assert_eq!(is_client_hello(&with_more), Some(true));
+
+        assert_eq!(is_client_hello(b"GET / HTTP/1.1"), Some(false));
+        assert_eq!(is_client_hello(b"S"), Some(false));
+        // A record longer than TLS allows.
+        assert_eq!(is_client_hello(&[22, 3, 1, 0xFF, 0xFF]), Some(false));
+        // A message that goes on in the next record.
+        assert_eq!(is_client_hello(&[22, 3, 1, 0, 5, 1, 0, 1, 0, 0]), Some(false));
+    }
+}

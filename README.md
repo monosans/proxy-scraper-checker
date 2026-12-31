@@ -2,9 +2,9 @@
 
 ![The TUI during a run: per-protocol progress, the fastest proxies so far and logs](assets/tui.png)
 
-A proxy scraper and checker written in Rust.
+A proxy scraper, checker and rotating proxy server written in Rust.
 
-It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each one really works, and writes the survivors out with response times, geolocation and network ownership attached.
+It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each one really works, and writes the survivors out with response times, geolocation and network ownership attached. Or it keeps running and gives your programs working proxies: behind [one address that changes proxies by itself](#rotating-proxy), or through [an API](#api).
 
 ## Features
 
@@ -14,6 +14,7 @@ It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each
 - Each working proxy comes with its response time, and with its exit IP when `check_url` returns one. ASN and city-level geolocation are looked up in offline MaxMind databases, so there are no per-proxy API calls.
 - The interactive TUI follows the run through scraping, checking and saving, with per-protocol results, the fastest proxies so far, speed and time left. It rearranges itself for narrow screens, so it also fits a phone held upright. Without a terminal it prints plain logs, with a progress line every 30 seconds of checking, so it also runs under cron and in Docker.
 - Output is JSON with metadata, plus ready-to-paste plain text lists.
+- In [server mode](#server-mode) it's a rotating proxy for HTTP, HTTPS and SOCKS5 clients and a proxy API with Swagger docs. It keeps checking its proxies, looks for new ones, and replaces a proxy that fails before your program notices.
 
 ## Related
 
@@ -416,6 +417,88 @@ Results land in `./out`; `output.path` is ignored in Docker.
 The binary lands in `target/release/proxy-scraper-checker` on Linux/macOS, or `target\release\proxy-scraper-checker.exe` on Windows.
 
 </details>
+
+## Server mode
+
+By default the program finds working proxies, saves them to files and exits. In server mode it keeps running, keeps the proxies fresh and gives them to your programs.
+
+1. Set `mode = "server"` in `config.toml`. In Docker, skip this step.
+
+2. Start the program as usual. In Docker, start the `server` service from the folder with `compose.yaml`:
+
+   ```bash
+   docker compose build server # on Linux and macOS, add --build-arg UID=$(id -u) --build-arg GID=$(id -g)
+   docker compose up -d server
+   ```
+
+   `docker compose logs -f server` shows what it's doing, and `docker compose stop server` stops it.
+
+3. Try it:
+
+   ```bash
+   curl -x http://127.0.0.1:8080 https://ipv4.icanhazip.com
+   curl http://127.0.0.1:8000/proxy
+   ```
+
+   After the first start, give it a minute to find proxies. Later starts begin with the saved ones.
+
+> [!WARNING]
+> There is no password. Only your computer can connect until you change `host` in `config.toml` or the ports in `compose.yaml`. Never open the server to the internet: strangers would use it.
+
+The `[server]` section of `config.toml` has the ports and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
+
+### Rotating proxy
+
+Enter `127.0.0.1` and port `8080` as an HTTP or SOCKS5 proxy in your browser or program:
+
+```python
+import requests
+
+proxy = "http://127.0.0.1:8080"
+print(requests.get("https://ipv4.icanhazip.com", proxies={"http": proxy, "https": proxy}).text)
+```
+
+- Every new connection goes out through another proxy. A program that keeps its connection open keeps its proxy too.
+- If a proxy fails or is slow to answer, the next one takes over by itself.
+- `https://` sites stay encrypted all the way, so a proxy can't read or change them. With `http://` sites it can: never send passwords there.
+
+To choose the proxies, put what you want into the username, joined with `-`. The password can be anything.
+
+| Part            | Meaning                                                            |
+| --------------- | ------------------------------------------------------------------ |
+| `country-us,gb` | Only these countries, by two-letter code                           |
+| `protocol-http` | Only this protocol: `http`, `socks4` or `socks5`                   |
+| `max_latency-2` | Only proxies that take at most 2 seconds for a whole request       |
+| `session-anna`  | The same proxy every time while it works. The name can be any word |
+
+For example, a proxy from the US or the UK that stays the same:
+
+```bash
+curl -x http://country-us,gb-session-anna@127.0.0.1:8080 https://ipv4.icanhazip.com
+```
+
+If no proxy matches, you get an error, never a proxy from another country.
+
+### API
+
+Open <http://127.0.0.1:8000/docs> to see and try everything in Swagger. The OpenAPI schema is at `/openapi.json`.
+
+| Address        | What you get                                                       |
+| -------------- | ------------------------------------------------------------------ |
+| `/proxy`       | The next proxy as JSON, with its latency, reliability and country  |
+| `/proxies`     | All working proxies as JSON, the best first                        |
+| `/proxy.txt`   | The next proxy as text, such as `socks5://1.2.3.4:1080`            |
+| `/proxies.txt` | All working proxies as text, one per line                          |
+| `/status`      | How many proxies there are, and how long ago the sources were read |
+
+The first four take `country`, `protocol` and `max_latency`, for example `/proxies.txt?country=US,GB&protocol=socks5`.
+
+### How it stays fresh
+
+- Every proxy is checked again every 30 seconds to 5 minutes, less often the longer it keeps working. The ones that keep failing are dropped.
+- The sources are read again every hour, or sooner when half of the proxies are gone.
+- The fastest and most reliable half of the proxies takes turns.
+- SOCKS4 proxies that can't look up site names are left out, as your programs would have to do it for them.
 
 ## Verifying downloads
 

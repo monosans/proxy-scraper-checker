@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{io, net::IpAddr, path::PathBuf, time::Duration};
 
 use color_eyre::eyre::{OptionExt as _, WrapErr as _, eyre};
 use tokio::io::AsyncWriteExt as _;
@@ -12,6 +12,22 @@ use crate::{
 
 const CACHE_DIRECTORY_NAME: &str = "proxy_scraper_checker";
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub type IpDb = maxminddb::Reader<maxminddb::Mmap>;
+
+// A bad record costs one proxy its ASN or geolocation, not the rest theirs.
+pub fn lookup<'a, T>(db: &'a IpDb, addr: IpAddr) -> Option<T>
+where
+    T: serde::Deserialize<'a>,
+{
+    match db.lookup(addr).and_then(|entry| entry.decode()) {
+        Ok(record) => record,
+        Err(e) => {
+            tracing::warn!("failed to look up {addr} in IP database: {e}");
+            None
+        }
+    }
+}
 
 async fn get_cache_path() -> crate::Result<PathBuf> {
     static CACHE: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
@@ -51,7 +67,7 @@ where
     Ok(result?)
 }
 
-async fn open_reader(path: PathBuf) -> crate::Result<maxminddb::Reader<maxminddb::Mmap>> {
+async fn open_reader(path: PathBuf) -> crate::Result<IpDb> {
     tokio::task::spawn_blocking(move || {
         // SAFETY: a mapped file must not change while the reader is alive. This
         // program never writes to a file once it's opened here: a download fills
@@ -141,7 +157,7 @@ impl DbType {
         Ok(())
     }
 
-    pub async fn open_mmap(self) -> crate::Result<maxminddb::Reader<maxminddb::Mmap>> {
+    pub async fn open_mmap(self) -> crate::Result<IpDb> {
         open_reader(self.db_path().await?).await
     }
 
@@ -424,6 +440,20 @@ pub mod tests {
                     &text("subdivisions"),
                     &ARRAY_OF_ONE,
                     &names("Bayern", "Bavaria"),
+                ]
+                .concat(),
+            )
+        }
+
+        // Every IPv4 address is in Germany.
+        pub fn country_database() -> Vec<u8> {
+            database_of(
+                &[
+                    [MAP_OF_ONE].as_slice(),
+                    &text("country"),
+                    &[MAP_OF_ONE],
+                    &text("iso_code"),
+                    &text("DE"),
                 ]
                 .concat(),
             )

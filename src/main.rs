@@ -12,6 +12,7 @@ mod parsers;
 mod proxy;
 mod raw_config;
 mod scraper;
+mod server;
 #[cfg(feature = "tui")]
 mod tui;
 mod utils;
@@ -234,11 +235,13 @@ where
     Ok(summary)
 }
 
-async fn main_task(
+// Everything the sources have, with the IP databases brought up to date on the
+// way.
+async fn collect(
     config: Arc<config::Config>,
     token: tokio_util::sync::CancellationToken,
     #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<event::Event>,
-) -> Result<compact_str::CompactString> {
+) -> Result<Vec<proxy::Proxy>> {
     let http_client = http::create_reqwest_client(&config).await?;
 
     // The databases download while scraping rather than while checking, so
@@ -253,15 +256,28 @@ async fn main_task(
             tx.clone(),
         ),
         scraper::scrape_all(
-            Arc::clone(&config),
+            config,
             http_client,
-            token.clone(),
+            token,
             #[cfg(feature = "tui")]
-            tx.clone(),
+            tx,
         ),
     );
+    scraped
+}
 
-    let scraped = scraped?;
+async fn main_task(
+    config: Arc<config::Config>,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<event::Event>,
+) -> Result<compact_str::CompactString> {
+    let scraped = collect(
+        Arc::clone(&config),
+        token.clone(),
+        #[cfg(feature = "tui")]
+        tx.clone(),
+    )
+    .await?;
     let found = output::count_by_protocol(&scraped);
 
     let summary = if let Some(check_url) = config.checking.check_url.clone() {
@@ -494,6 +510,10 @@ async fn run_without_tui(
         &tx,
     );
 
+    if config.server.is_some() {
+        return server::app::run(config, token).await;
+    }
+
     main_task(
         config,
         token,
@@ -524,9 +544,13 @@ async fn main() -> Result<()> {
     let raw_config = raw_config::read_config(&raw_config::get_config_path()).await?;
     let logging_filter = create_logging_filter(raw_config.debug);
 
-    // Under cron or with the output redirected there is nothing to draw on.
+    // Under cron or with the output redirected there is nothing to draw on, and
+    // the TUI follows a run that ends.
     #[cfg(feature = "tui")]
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    if raw_config.mode == raw_config::Mode::Once
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
         return run_with_tui(raw_config, logging_filter).await;
     }
 

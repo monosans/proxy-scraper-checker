@@ -29,6 +29,8 @@
 # resolved relative to the working directory, so run it from the repository
 # root, and start bench/tls_server.py on 127.0.0.1:18443 first.
 
+mode = "once"
+
 debug = false
 
 [output]

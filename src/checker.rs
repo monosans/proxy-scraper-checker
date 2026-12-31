@@ -76,11 +76,6 @@ async fn resolve_check_url(check_url: &url::Url) -> Vec<SocketAddr> {
     if let Ok(Ok(addrs)) = lookup.await { addrs } else { Vec::new() }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the workers share seven handles with the setup around them, which would all become \
-              arguments"
-)]
 pub async fn check_all(
     config: Arc<Config>,
     check_url: url::Url,
@@ -88,21 +83,64 @@ pub async fn check_all(
     token: tokio_util::sync::CancellationToken,
     #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
 ) -> crate::Result<Vec<CheckedProxy>> {
-    let workers_count = config.checking.max_concurrent_checks.min(proxies.len());
+    let checked_proxies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let workers_count = config.checking.max_concurrent_checks;
+    let found = Arc::clone(&checked_proxies);
+    check_each(
+        config,
+        check_url,
+        proxies,
+        workers_count,
+        move |checked| found.lock().push(checked),
+        token,
+        #[cfg(feature = "tui")]
+        tx,
+    )
+    .await?;
+    Ok(Arc::into_inner(checked_proxies).ok_or_eyre("failed to unwrap Arc")?.into_inner())
+}
+
+// Hands every working proxy to `found` as soon as its check is over.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the workers share seven handles with the setup around them, which would all become \
+              arguments"
+)]
+pub async fn check_each<F>(
+    config: Arc<Config>,
+    check_url: url::Url,
+    proxies: Vec<Proxy>,
+    max_workers: usize,
+    found: F,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
+) -> crate::Result<()>
+where
+    F: Fn(CheckedProxy) + Send + Sync + 'static,
+{
+    let workers_count = max_workers.min(proxies.len());
     if workers_count == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let prepare = async {
         tokio::try_join!(
-            async { Ok(Arc::new(resolve_check_url(&check_url).await)) },
+            async {
+                // The server gives its proxies to programs that name the host
+                // they want, so a proxy that needs an address is no use there.
+                Ok(Arc::new(if config.server.is_some() {
+                    Vec::new()
+                } else {
+                    resolve_check_url(&check_url).await
+                }))
+            },
             http::build_rustls_config(http::TlsProfile::Checking),
         )
     };
 
     let (check_url_addrs, tls_backend) = tokio::select! {
         biased;
-        () = token.cancelled() => return Ok(Vec::new()),
+        () = token.cancelled() => return Ok(()),
         res = prepare => res?,
     };
 
@@ -126,14 +164,14 @@ pub async fn check_all(
 
     let check_url = Arc::new(check_url);
     let queue = Arc::new(parking_lot::Mutex::new(proxies));
-    let checked_proxies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let found = Arc::new(found);
 
     let mut join_set = tokio::task::JoinSet::<()>::new();
     for _ in 0..workers_count {
         let progress = Arc::clone(&progress);
         let check_url = Arc::clone(&check_url);
         let check_url_addrs = Arc::clone(&check_url_addrs);
-        let checked_proxies = Arc::clone(&checked_proxies);
+        let found = Arc::clone(&found);
         let config = Arc::clone(&config);
         let queue = Arc::clone(&queue);
         let tls_backend = tls_backend.clone();
@@ -161,7 +199,7 @@ pub async fn check_all(
                                 address: format_compact!("{}:{}", proxy.host, proxy.port),
                                 latency,
                             })));
-                            checked_proxies.lock().push(CheckedProxy { proxy, latency, exit_ip });
+                            found(CheckedProxy { proxy, latency, exit_ip });
                         }
                         Err(e) if tracing::event_enabled!(tracing::Level::DEBUG) => {
                             tracing::debug!(
@@ -186,6 +224,7 @@ pub async fn check_all(
     drop(check_url);
     drop(check_url_addrs);
     drop(config);
+    drop(found);
     drop(queue);
     drop(tls_backend);
     drop(token);
@@ -230,7 +269,7 @@ pub async fn check_all(
         }
     }
 
-    Ok(Arc::into_inner(checked_proxies).ok_or_eyre("failed to unwrap Arc")?.into_inner())
+    Ok(())
 }
 
 #[cfg(test)]

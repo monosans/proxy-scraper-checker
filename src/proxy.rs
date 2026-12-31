@@ -14,7 +14,18 @@ use crate::{config::Config, parsers::parse_exit_ip};
 const MAX_EXIT_IP_BODY: usize = 64 * 1024;
 
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Deserialize,
+    serde::Serialize,
+    utoipa::ToSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyType {
     Http = 1 << 0_u8,

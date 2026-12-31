@@ -13,6 +13,8 @@
 # is resolved relative to the working directory, so run it from the repository
 # root.
 
+mode = "once"
+
 debug = false
 
 [output]

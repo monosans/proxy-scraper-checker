@@ -1,4 +1,10 @@
-use std::{num::NonZero, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZero,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use color_eyre::eyre::{WrapErr as _, eyre};
 
@@ -7,6 +13,7 @@ use crate::{
     http::BasicAuth,
     proxy::{PerProxyType, ProxyType, ProxyTypeSet},
     raw_config,
+    server::filter::Country,
     utils::is_container,
 };
 
@@ -55,7 +62,31 @@ pub struct OutputConfig {
     pub json: JsonOutputConfig,
 }
 
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub host: IpAddr,
+    pub api_port: u16,
+    pub proxy_port: u16,
+    #[serde(deserialize_with = "raw_config::deserialize_countries")]
+    pub proxy_countries: Vec<Country>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            api_port: 8000,
+            proxy_port: 8080,
+            proxy_countries: Vec::new(),
+        }
+    }
+}
+
 pub struct Config {
+    /// Only in server mode.
+    pub server: Option<ServerConfig>,
     pub scraping: ScrapingConfig,
     pub checking: CheckingConfig,
     pub output: OutputConfig,
@@ -77,15 +108,15 @@ async fn get_output_path(configured: PathBuf) -> crate::Result<PathBuf> {
 // Left for what isn't a check: the event loop, the terminal, DNS, the output.
 const RESERVED_FILE_DESCRIPTORS: usize = 16;
 
-fn get_max_concurrent_checks(requested: NonZero<usize>) -> usize {
+fn get_max_concurrent_checks(requested: NonZero<usize>, has_clients: bool) -> usize {
     let requested = requested.get();
     let Ok(limit) = rlimit::increase_nofile_limit(u64::MAX) else {
         return requested;
     };
-    let limit = usize::try_from(limit)
-        .unwrap_or(usize::MAX)
-        .saturating_sub(RESERVED_FILE_DESCRIPTORS)
-        .max(1);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    // The clients of the server need connections too, several for each.
+    let for_clients = if has_clients { limit.div_ceil(4) } else { 0 };
+    let limit = limit.saturating_sub(for_clients).saturating_sub(RESERVED_FILE_DESCRIPTORS).max(1);
 
     if requested > limit {
         tracing::warn!(
@@ -100,11 +131,11 @@ fn get_max_concurrent_checks(requested: NonZero<usize>) -> usize {
 
 impl Config {
     pub const fn exit_ip_enabled(&self) -> bool {
-        self.output.json.enabled && self.checking.check_url.is_some()
+        (self.output.json.enabled || self.server.is_some()) && self.checking.check_url.is_some()
     }
 
     pub const fn asn_enabled(&self) -> bool {
-        self.exit_ip_enabled() && self.output.json.include_asn
+        self.output.json.enabled && self.exit_ip_enabled() && self.output.json.include_asn
     }
 
     pub const fn geolocation_enabled(&self) -> bool {
@@ -122,6 +153,26 @@ impl Config {
             ));
         }
 
+        let server = match raw_config.mode {
+            raw_config::Mode::Once => None,
+            raw_config::Mode::Server => Some(raw_config.server),
+        };
+        if server.is_some() && raw_config.checking.check_url.is_none() {
+            return Err(eyre!(
+                "mode = \"server\" only gives out proxies that work, so it needs \
+                 'checking.check_url' in config"
+            ));
+        }
+
+        if let Some(server) = &server
+            && !server.proxy_countries.is_empty()
+            && !raw_config.output.json.include_geolocation
+        {
+            return Err(eyre!(
+                "'server.proxy_countries' needs 'output.json.include_geolocation' in config"
+            ));
+        }
+
         // Every check builds its own client, so this would fail each of them,
         // and failed checks are only logged in debug mode.
         reqwest::header::HeaderValue::from_bytes(raw_config.checking.user_agent.as_bytes())
@@ -129,7 +180,7 @@ impl Config {
 
         let output_path = get_output_path(raw_config.output.path).await?;
         let max_concurrent_checks =
-            get_max_concurrent_checks(raw_config.checking.max_concurrent_checks);
+            get_max_concurrent_checks(raw_config.checking.max_concurrent_checks, server.is_some());
 
         let mut sources = PerProxyType::<Vec<Arc<Source>>>::default();
         let mut enabled_protocols = ProxyTypeSet::default();
@@ -146,6 +197,7 @@ impl Config {
         }
 
         Ok(Self {
+            server,
             scraping: ScrapingConfig {
                 max_proxies_per_source: raw_config.scraping.max_proxies_per_source,
                 timeout: raw_config.scraping.timeout,
@@ -178,7 +230,7 @@ pub mod tests {
 
     use super::{Config, get_max_concurrent_checks};
     use crate::{
-        raw_config::RawConfig,
+        raw_config::{Mode, RawConfig},
         utils::{
             is_container,
             tests::{capture_logs, listen_everywhere},
@@ -242,7 +294,7 @@ pub mod tests {
             return;
         }
         let logs = capture_logs();
-        let limit = get_max_concurrent_checks(NonZero::<usize>::MAX);
+        let limit = get_max_concurrent_checks(NonZero::<usize>::MAX, false);
         assert!(limit < usize::MAX);
         let text = logs.text();
         drop(logs);
@@ -255,8 +307,42 @@ pub mod tests {
         );
 
         let logs = capture_logs();
-        assert_eq!(get_max_concurrent_checks(NonZero::new(limit).unwrap()), limit);
+        assert_eq!(get_max_concurrent_checks(NonZero::new(limit).unwrap(), false), limit);
         assert_eq!(logs.text(), "");
+        drop(logs);
+
+        assert!(get_max_concurrent_checks(NonZero::<usize>::MAX, true) < limit);
+    }
+
+    #[tokio::test]
+    async fn the_server_needs_to_know_which_proxies_work() {
+        let mut raw_config: RawConfig = toml::from_str(include_str!("../config.toml")).unwrap();
+        raw_config.mode = Mode::Server;
+        raw_config.checking.check_url = None;
+        let error = Config::from_raw_config(raw_config).await.err().unwrap();
+        assert!(error.to_string().contains("'checking.check_url'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn choosing_countries_needs_geolocation() {
+        let mut raw_config: RawConfig = toml::from_str(include_str!("../config.toml")).unwrap();
+        raw_config.mode = Mode::Server;
+        raw_config.server.proxy_countries = vec!["US".parse().unwrap()];
+        raw_config.output.json.include_geolocation = false;
+        let error = Config::from_raw_config(raw_config).await.err().unwrap();
+        assert!(error.to_string().contains("'output.json.include_geolocation'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_server_finds_out_countries_without_json_output() {
+        let config = test_config(|raw| {
+            raw.mode = Mode::Server;
+            raw.output.json.enabled = false;
+        })
+        .await;
+        assert!(config.server.is_some());
+        assert!(config.geolocation_enabled());
+        assert!(!config.asn_enabled());
     }
 
     #[tokio::test]

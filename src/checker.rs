@@ -201,11 +201,7 @@ where
                             found(CheckedProxy { proxy, latency, exit_ip }).await;
                         }
                         Err(e) if tracing::event_enabled!(tracing::Level::DEBUG) => {
-                            tracing::debug!(
-                                "{}: {}",
-                                proxy.to_compact_string(true),
-                                pretty_error(&e.into())
-                            );
+                            tracing::debug!("{}: {}", proxy.shown(), pretty_error(&e.into()));
                         }
                         Err(_) => {}
                     }
@@ -286,7 +282,7 @@ mod tests {
     use crate::{
         config::{Config, tests::test_config},
         http::tests::{serve, serve_then_stall},
-        proxy::{CheckedProxy, Proxy, ProxyType},
+        proxy::{CheckedProxy, Proxy, ProxyAuth, ProxyType},
         raw_config::RawConfig,
         utils::tests::capture_logs,
     };
@@ -366,9 +362,11 @@ mod tests {
         let logs = capture_logs();
         let (address, _) = serve(vec![EXIT_IP_REPLY]).await;
         let working = http_proxy(address);
-        let refusing = refusing_proxy().await;
+        let mut refusing = refusing_proxy().await;
         let expected = working.to_compact_string(false);
         let failed = refusing.to_compact_string(true);
+        refusing.auth =
+            Some(Box::new(ProxyAuth { username: "user".into(), password: "pass".into() }));
         let config = checking_config(|_| {}).await;
         let check_url = config.checking.check_url.clone().unwrap();
         #[cfg(feature = "tui")]

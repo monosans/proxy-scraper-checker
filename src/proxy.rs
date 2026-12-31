@@ -242,6 +242,12 @@ impl Proxy {
         self.write_to(&mut buf, include_protocol);
         buf.into()
     }
+
+    /// For the log, without the password: people attach it to bug reports.
+    pub fn shown(&self) -> compact_str::CompactString {
+        let Self { protocol, host, port, .. } = self;
+        compact_str::format_compact!("{}://{host}:{port}", protocol.as_str_lowercase())
+    }
 }
 
 #[expect(clippy::missing_trait_methods, reason = "ne is the negation of eq")]

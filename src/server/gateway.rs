@@ -29,7 +29,7 @@ use http::{
     uri::Scheme,
 };
 use hyper::{
-    body::{Body as _, Bytes, Incoming},
+    body::{Body as _, Bytes, Frame, Incoming, SizeHint},
     service::service_fn,
 };
 use hyper_util::{
@@ -110,11 +110,10 @@ struct Gateway {
     sessions: parking_lot::Mutex<HashMap<CompactString, Session>>,
 }
 
-/// A connection to a proxy that can read no further than it's asked to.
-struct ProxyStream {
-    stream: TcpStream,
-    byte_by_byte: bool,
-}
+/// A connection to a proxy during the handshake, read byte by byte. The
+/// connectors drop what comes right after the proxy's reply, and that can be a
+/// greeting of the site.
+struct ProxyStream(TcpStream);
 
 impl AsyncRead for ProxyStream {
     fn poll_read(
@@ -122,12 +121,9 @@ impl AsyncRead for ProxyStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.byte_by_byte {
-            return Pin::new(&mut self.stream).poll_read(cx, buf);
-        }
         let mut byte = [0];
         let mut read = ReadBuf::new(&mut byte);
-        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read))?;
+        ready!(Pin::new(&mut self.0).poll_read(cx, &mut read))?;
         buf.put_slice(read.filled());
         Poll::Ready(Ok(()))
     }
@@ -140,15 +136,46 @@ impl AsyncWrite for ProxyStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        Pin::new(&mut self.0).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        Pin::new(&mut self.0).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// The body of an answer, which casts doubt on the proxy if it breaks off.
+struct WatchedBody {
+    body: Body,
+    proxy: Arc<Proxy>,
+    server: Arc<Server>,
+}
+
+impl hyper::body::Body for WatchedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let polled = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(polled, Poll::Ready(Some(Err(_)))) {
+            self.server.pool.doubt(&self.proxy);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -371,7 +398,7 @@ impl Gateway {
         let answer_timeout = self.server.config.checking.timeout;
         let (proxy, (mut stream, answer)) = self
             .race(destination, wish, |proxy| {
-                let stream = self.open(&proxy, Some(destination.clone()), false);
+                let stream = self.open(&proxy, Some(destination.clone()));
                 let hello = hello.clone();
                 async move {
                     let mut stream = stream.await?;
@@ -404,12 +431,8 @@ impl Gateway {
         words: Bytes,
         wish: &Wish,
     ) -> crate::Result<(TcpStream, Bytes)> {
-        // The client waits for the site to speak first.
-        let expects_greeting = words.is_empty();
         let (proxy, mut stream) = self
-            .race(destination, wish, |proxy| {
-                self.open(&proxy, Some(destination.clone()), expects_greeting)
-            })
+            .race(destination, wish, |proxy| self.open(&proxy, Some(destination.clone())))
             .await?;
         stream.write_all(&words).await.inspect_err(|_| self.server.pool.doubt(&proxy))?;
         Ok((stream, Bytes::new()))
@@ -426,14 +449,16 @@ impl Gateway {
         // port 80 when asked to.
         let open = |proxy: &Proxy| {
             let tunnel = (proxy.protocol != ProxyType::Http).then(|| destination.clone());
-            self.open(proxy, tunnel, false)
+            self.open(proxy, tunnel)
         };
 
         if !(head.method.is_safe() && body.is_end_stream()) {
             // The site may act on it, so it must not get it twice.
             let (proxy, stream) = self.race(&destination, wish, |proxy| open(&proxy)).await?;
             let request = Request::from_parts(prepare(head, &proxy)?, body);
-            return send(stream, request).await.inspect_err(|_| self.server.pool.doubt(&proxy));
+            let response =
+                send(stream, request).await.inspect_err(|_| self.server.pool.doubt(&proxy))?;
+            return Ok(self.watch(response, proxy));
         }
 
         // Shown if every proxy gets one, as then it comes from the site.
@@ -463,20 +488,23 @@ impl Gateway {
         match raced {
             Ok((proxy, response)) => {
                 self.server.pool.report(&proxy, true);
-                Ok(response)
+                Ok(self.watch(response, proxy))
             }
             Err(e) => refusal.lock().take().ok_or(e),
         }
     }
 
+    fn watch(&self, response: Response<Body>, proxy: Arc<Proxy>) -> Response<Body> {
+        let server = Arc::clone(&self.server);
+        response.map(|body| Body::new(WatchedBody { body, proxy, server }))
+    }
+
     /// Connects to the proxy, and through it to the destination if there is
-    /// one. The connectors drop what comes right after the proxy's reply, so a
-    /// greeting of the site has to be expected.
+    /// one.
     fn open(
         &self,
         proxy: &Proxy,
         destination: Option<Uri>,
-        expects_greeting: bool,
     ) -> impl Future<Output = crate::Result<TcpStream>> + Send + use<> {
         let mut connector = self.connector.clone();
         let address = Uri::try_from(format!("http://{}:{}", proxy.host, proxy.port));
@@ -492,10 +520,9 @@ impl Gateway {
                 let connector = connector_fn(move |address| {
                     let connecting = connector.call(address);
                     async move {
-                        connecting.await.map(|stream| {
-                            let stream = stream.into_inner();
-                            TokioIo::new(ProxyStream { stream, byte_by_byte: expects_greeting })
-                        })
+                        connecting
+                            .await
+                            .map(|stream| TokioIo::new(ProxyStream(stream.into_inner())))
                     }
                 });
                 let stream = match protocol {
@@ -518,7 +545,7 @@ impl Gateway {
                         socks.call(destination).await?
                     }
                 };
-                Ok(stream.into_inner().stream)
+                Ok(stream.into_inner().0)
             })
             .await
             .wrap_err("took too long to connect")?
@@ -577,7 +604,7 @@ impl Gateway {
                     tracing::debug!(
                         "{} through {}: {}",
                         shown(destination),
-                        proxy.to_compact_string(true),
+                        proxy.shown(),
                         pretty_error(&e)
                     );
                     failed.push(proxy);
@@ -995,6 +1022,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_proxy_that_breaks_off_an_answer_is_checked_at_once() {
+        for method in ["GET", "POST"] {
+            let cut = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf";
+            let (proxies, requests) = proxies([vec![cut.into()], vec![page("again")]]).await;
+            let broken = proxies.first().unwrap().port;
+            let server = server_with(proxies).await;
+
+            let request = format!(
+                "{method} http://site.test/ HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+            );
+            let answer = exchange(gateway(&server).await, &request).await;
+
+            assert!(answer.ends_with("\r\n\r\nhalf"), "{answer}");
+            let received: Vec<_> = requests.iter().map(|requests| requests.lock().len()).collect();
+            assert_eq!(received, [1, 0]);
+            let due = server.pool.take_due(10);
+            assert_eq!(due.iter().map(|proxy| proxy.port).collect::<Vec<_>>(), [broken]);
+        }
+    }
+
+    #[tokio::test]
     async fn an_error_every_proxy_gets_is_shown_as_the_site_sent_it() {
         let (proxies, _) = proxies([vec![UNAVAILABLE.into()], vec![UNAVAILABLE.into()]]).await;
         let ports = ports(&proxies);
@@ -1183,18 +1231,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_greeting_that_comes_with_the_reply_of_the_proxy_arrives() {
-        let http = "HTTP/1.1 200 OK\r\n\r\nSSH-2.0-site\r\n";
-        let (proxies, _) = proxies([vec![http.into()]]).await;
-        let mut client =
-            TcpStream::connect(gateway(&server_with(proxies).await).await).await.unwrap();
-        client.write_all(b"CONNECT site.test:22 HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
-        read_head(&mut client).await;
-        let mut greeting = String::new();
-        timeout(Duration::from_secs(20), client.read_to_string(&mut greeting))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(greeting, "SSH-2.0-site\r\n");
+        const GREETING: &[u8] = b"SSH-2.0-site\r\n";
+        let reply = "HTTP/1.1 200 OK\r\n\r\nSSH-2.0-site\r\n";
+        // Some clients wait for it, and some speak at once.
+        for words in ["", "SSH-2.0-client\r\n"] {
+            let (proxy, _held) = serve_then_stall(reply).await;
+            let server = server_with(vec![http_proxy(proxy)]).await;
+            let mut client = TcpStream::connect(gateway(&server).await).await.unwrap();
+            client.write_all(b"CONNECT site.test:22 HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+            read_head(&mut client).await;
+            client.write_all(words.as_bytes()).await.unwrap();
+            let mut greeting = [0; GREETING.len()];
+            timeout(Duration::from_secs(20), client.read_exact(&mut greeting))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(greeting, GREETING);
+        }
     }
 
     #[tokio::test]

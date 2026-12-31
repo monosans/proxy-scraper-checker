@@ -348,13 +348,19 @@ impl Pool {
                 entry.check_after(MIN_CHECK_INTERVAL, now);
                 continue;
             }
+            // It failed a client during the check, which may have missed that.
+            let is_due_again = entry.next_check <= now;
+            let is_doubted = is_due_again && entry.doubted;
             entry.learn(result.is_some(), successes);
+            entry.doubted = is_doubted;
             entry.check_interval = if result.is_some() {
                 entry.check_interval.saturating_mul(2).min(MAX_CHECK_INTERVAL)
             } else {
                 MIN_CHECK_INTERVAL
             };
-            entry.check_after(entry.check_interval, now);
+            if !is_due_again {
+                entry.check_after(entry.check_interval, now);
+            }
             if let Some((latency, exit_ip)) = result {
                 entry.latency = entry
                     .latency
@@ -571,6 +577,24 @@ mod tests {
             pool.report(&proxy(1), round.is_multiple_of(2));
         }
         assert!(pool.contains(&proxy(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_during_a_check_asks_for_another_one() {
+        let failures: [fn(&Pool); 2] =
+            [|pool| pool.doubt(&proxy(1)), |pool| pool.report(&proxy(1), false)];
+        for fail in failures {
+            let pool = pool_of(1..=2);
+            advance(MIN_CHECK_INTERVAL.saturating_mul(2)).await;
+            assert_eq!(pool.take_due(10).len(), 2);
+            fail(&pool);
+            check_all(&pool, true);
+            let due = pool.take_due(10);
+            assert_eq!(due.iter().map(|proxy| proxy.port).collect::<Vec<_>>(), [1]);
+
+            check_all(&pool, true);
+            assert!(pool.take_due(10).is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -105,13 +105,12 @@ impl Server {
         .await
     }
 
-    // Without a password, the check of a proxy that is this server works too, and
-    // it would then send its clients in circles. On a loopback address no router
-    // can give it another port.
+    // The check of a proxy that is this server can work too, and it would then send
+    // its clients in circles. On a loopback address no router can give it another
+    // port.
     async fn admit(&self, checked: CheckedProxy) {
-        let settings = &self.settings;
-        let may_be_us = settings.password.is_empty()
-            && (!settings.host.is_loopback() || checked.proxy.port == settings.port);
+        let may_be_us =
+            !self.settings.host.is_loopback() || checked.proxy.port == self.settings.port;
         let patience = self.config.checking.connect_timeout;
         if !(may_be_us && gateway::leads_back(&checked.proxy, self.instance, patience).await) {
             self.pool.add(checked);
@@ -381,7 +380,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn the_server_stays_out_of_its_own_pool() {
-        for host in ["127.0.0.1", "0.0.0.0"] {
+        for (host, password) in [("127.0.0.1", ""), ("0.0.0.0", ""), ("127.0.0.1", "secret")] {
             let mut server = empty_server(|_| {}).await;
             let listener = listen("127.0.0.1".parse().unwrap(), 0).await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -390,6 +389,7 @@ pub mod tests {
             let settings = &mut Arc::get_mut(&mut server).unwrap().settings;
             settings.host = host.parse().unwrap();
             settings.port = address.port();
+            settings.password = password.into();
             tokio::spawn(gateway::serve(listener, Arc::clone(&server)));
             let (stranger, _) = serve(vec![EXIT_IP_REPLY]).await;
 
@@ -397,8 +397,8 @@ pub mod tests {
                 server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None }).await;
             }
 
-            assert_eq!(server.pool.len(), 1, "{host}");
-            assert!(server.pool.contains(&http_proxy(stranger)), "{host}");
+            assert_eq!(server.pool.len(), 1, "{host} {password}");
+            assert!(server.pool.contains(&http_proxy(stranger)), "{host} {password}");
         }
     }
 

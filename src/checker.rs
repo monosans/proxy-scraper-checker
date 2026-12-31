@@ -11,7 +11,7 @@ use color_eyre::eyre::OptionExt as _;
 use compact_str::{CompactString, format_compact};
 
 #[cfg(feature = "tui")]
-use crate::event::{AppEvent, Event, Stage};
+use crate::event::{AppEvent, Event, FastProxy, Stage};
 use crate::{
     config::Config,
     http,
@@ -193,11 +193,11 @@ where
                         Ok((latency, exit_ip)) => {
                             progress.working.fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "tui")]
-                            drop(tx.send(Event::App(AppEvent::ProxyWorking {
+                            drop(tx.send(Event::App(AppEvent::ProxyWorking(FastProxy {
                                 protocol: proxy.protocol,
                                 address: format_compact!("{}:{}", proxy.host, proxy.port),
                                 latency,
-                            })));
+                            }))));
                             found(CheckedProxy { proxy, latency, exit_ip }).await;
                         }
                         Err(e) if tracing::event_enabled!(tracing::Level::DEBUG) => {
@@ -395,7 +395,7 @@ mod tests {
 
         #[cfg(feature = "tui")]
         {
-            use crate::event::{AppEvent, Event, Stage};
+            use crate::event::{AppEvent, Event, FastProxy, Stage};
 
             let events: Vec<_> = std::iter::from_fn(move || rx.try_recv().ok()).collect();
             assert!(matches!(events.first(), Some(Event::App(AppEvent::Stage(Stage::Checking)))));
@@ -409,7 +409,11 @@ mod tests {
             let working: Vec<_> = events
                 .iter()
                 .filter_map(|event| {
-                    if let Event::App(AppEvent::ProxyWorking { protocol, address, latency }) = event
+                    if let Event::App(AppEvent::ProxyWorking(FastProxy {
+                        protocol,
+                        address,
+                        latency,
+                    })) = event
                     {
                         Some((*protocol, address.as_str(), *latency))
                     } else {

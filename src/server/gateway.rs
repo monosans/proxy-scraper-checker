@@ -11,7 +11,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -564,6 +564,7 @@ impl Gateway {
         F: Fn(Arc<Proxy>) -> Fut,
         Fut: Future<Output = crate::Result<T>> + Send + 'static,
     {
+        self.server.requests.fetch_add(1, Ordering::Relaxed);
         let pool = &self.server.pool;
         let mut attempts = JoinSet::new();
         let mut tried = Vec::new();
@@ -614,6 +615,7 @@ impl Gateway {
             }
         }
 
+        self.server.failed_requests.fetch_add(1, Ordering::Relaxed);
         let Some(first) = tried.first() else {
             return Err(eyre!("no working proxy matches"));
         };

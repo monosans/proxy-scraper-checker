@@ -14,8 +14,8 @@ use unicode_width::UnicodeWidthStr as _;
 
 use super::app::{DbProgress, FASTEST_KEPT, Mode, ProtocolProgress, State};
 use crate::{
-    config::Config,
-    event::Stage,
+    config::{Config, ServerConfig},
+    event::{FastProxy, Stage},
     utils::{clock, grouped},
 };
 
@@ -382,6 +382,15 @@ fn database_rows(config: &Config, state: &State) -> Vec<Row> {
 }
 
 fn stepper(config: &Config, state: &State) -> Vec<Span<'static>> {
+    if state.stage == Stage::Waiting {
+        return state.server.next_update.map_or_else(Vec::new, |left| {
+            vec![
+                Span::styled("Next update in ", dim()),
+                Span::raw(clock(left.as_secs()).to_string()),
+            ]
+        });
+    }
+
     let mut steps = vec![(Stage::Scraping, "Scrape")];
     if config.checking.check_url.is_some() {
         steps.push((Stage::Checking, "Check"));
@@ -493,6 +502,38 @@ fn outcome(config: &Config, state: &State, width: usize) -> Vec<Line<'static>> {
     wrap(&text, width.max(1)).map(move |line| Line::styled(line.to_owned(), style)).collect()
 }
 
+// What to connect to, and how that goes.
+fn server_lines(config: &Config, server: &ServerConfig, state: &State) -> Vec<Line<'static>> {
+    let working_now: usize = config
+        .scraping
+        .enabled_protocols
+        .iter()
+        .map(|protocol| *state.server.working.get(protocol))
+        .sum();
+    let named = |name: &str, value: String| {
+        vec![Span::styled(format!("{name:<16}"), dim()), Span::raw(value)]
+    };
+    let mut requests = named("Requests", grouped(state.server.requests).to_string());
+    if state.server.failed != 0 {
+        requests.push(gap());
+        requests.push(Span::styled(format!("{} failed", grouped(state.server.failed)), warning()));
+    }
+    let mut lines = vec![
+        named("Rotating proxy", server.address().to_string()).into(),
+        named("API", format!("http://{}", server.address())).into(),
+        vec![
+            Span::styled(format!("{:<16}", "Proxies"), dim()),
+            Span::styled(format!("{} working", grouped(working_now)), working()),
+        ]
+        .into(),
+        requests.into(),
+    ];
+    if state.server.offline {
+        lines.push(Line::styled("Every proxy fails, are you offline?", warning()));
+    }
+    lines
+}
+
 fn overview(
     config: &Config,
     state: &State,
@@ -508,18 +549,27 @@ fn overview(
     };
 
     let enabled = config.scraping.enabled_protocols;
+    let progress = |protocol| {
+        let mut progress = *state.protocols.get(protocol);
+        if config.server.is_some() {
+            progress.proxies_working = *state.server.working.get(protocol);
+        }
+        progress
+    };
     let mut protocols: Vec<_> = enabled
         .iter()
-        .map(move |protocol| {
-            protocol_row(protocol.as_str_uppercase(), *state.protocols.get(protocol), checked)
-        })
+        .map(|protocol| protocol_row(protocol.as_str_uppercase(), progress(protocol), checked))
         .collect();
     if protocols.len() > 1 {
-        let all = enabled
-            .iter()
-            .map(move |protocol| *state.protocols.get(protocol))
-            .fold(ProtocolProgress::default(), ProtocolProgress::plus);
+        let all =
+            enabled.iter().map(progress).fold(ProtocolProgress::default(), ProtocolProgress::plus);
         protocols.push(protocol_row("All", all, checked));
+    }
+    if config.server.is_some() {
+        // Of all that work now, few come from this update.
+        for row in &mut protocols {
+            row.share = CompactString::default();
+        }
     }
     let databases = database_rows(config, state);
     let columns = Columns::fit(width, protocols.iter().chain(&databases), &headings, stacked);
@@ -528,6 +578,12 @@ fn overview(
     // gets cut.
     let mut lines = header(config, state, width, stacked);
     lines.extend(outcome(config, state, width));
+    if let Some(server) = &config.server {
+        if roomy {
+            lines.push(Line::default());
+        }
+        lines.extend(server_lines(config, server, state));
+    }
     if roomy {
         lines.push(Line::default());
         lines.push(columns.heading(&headings));
@@ -566,15 +622,15 @@ fn elided(text: &str, width: usize) -> CompactString {
 
 // A cut-off port would read as a real one, so on narrow screens the protocol
 // goes before any address does.
-fn fastest(state: &State, width: usize, rows: usize) -> Text<'static> {
-    let proxies = state.fastest.iter().take(rows);
+fn fastest(title: &'static str, proxies: &[FastProxy], width: usize) -> Text<'static> {
+    let proxies = proxies.iter();
     let longest = proxies.clone().map(|proxy| proxy.address.len()).max().unwrap_or(0);
     let room = width.min(FASTEST_MAX_WIDTH).saturating_sub(GAP.len()).saturating_sub(LATENCY_WIDTH);
     let name_width = NAME_WIDTH.saturating_add(GAP.len());
     let named = room >= name_width.saturating_add(longest);
     let room = if named { room.saturating_sub(name_width) } else { room };
 
-    let mut lines = vec![Line::styled("Fastest proxies", dim())];
+    let mut lines = vec![Line::styled(title, dim())];
     for proxy in proxies {
         let mut spans = Vec::with_capacity(4);
         if named {
@@ -588,9 +644,14 @@ fn fastest(state: &State, width: usize, rows: usize) -> Text<'static> {
     Text::from(lines)
 }
 
-fn footer(state: &State, width: usize) -> (Line<'static>, Option<Line<'static>>) {
+fn footer(config: &Config, state: &State, width: usize) -> (Line<'static>, Option<Line<'static>>) {
     if state.input_lost {
-        return (Line::styled("Keyboard input lost, exits after the run", warning()), None);
+        let text = if config.server.is_some() {
+            "Keyboard input lost"
+        } else {
+            "Keyboard input lost, exits after the run"
+        };
+        return (Line::styled(text, warning()), None);
     }
 
     let mut keys: Vec<(&str, &str)> = Vec::with_capacity(4);
@@ -709,10 +770,15 @@ pub fn draw(f: &mut Frame<'_>, config: &Config, state: &State, logger_state: &Tu
         .saturating_sub(FASTEST_TITLE_AND_GAP);
     // Compact layouts would show it, only for a taller screen to take it back.
     let fastest_fits = roomy && (stacked || full.width >= STACKED_MAX_WIDTH);
+    let (fastest_title, proxies) = if config.server.is_some() {
+        ("Best proxies", &state.server.best)
+    } else {
+        ("Fastest proxies", &state.fastest)
+    };
     let fastest_rows = if !fastest_fits || fastest_room < FASTEST_MIN_ROWS {
         0
     } else {
-        state.fastest.len().min(FASTEST_KEPT).min(usize::from(fastest_room))
+        proxies.len().min(FASTEST_KEPT).min(usize::from(fastest_room))
     };
     let fastest_height = if fastest_rows == 0 {
         0
@@ -732,7 +798,11 @@ pub fn draw(f: &mut Frame<'_>, config: &Config, state: &State, logger_state: &Tu
     f.render_widget(Paragraph::new(overview), overview_area);
     if fastest_rows != 0 {
         f.render_widget(
-            Paragraph::new(fastest(state, usize::from(area.width), fastest_rows)),
+            Paragraph::new(fastest(
+                fastest_title,
+                proxies.get(..fastest_rows).unwrap_or_default(),
+                usize::from(area.width),
+            )),
             fastest_area,
         );
     }
@@ -741,7 +811,7 @@ pub fn draw(f: &mut Frame<'_>, config: &Config, state: &State, logger_state: &Tu
         logs_area,
     );
 
-    let (keys, url) = footer(state, usize::from(footer_area.width));
+    let (keys, url) = footer(config, state, usize::from(footer_area.width));
     f.render_widget(keys, footer_area);
     if let Some(url) = url {
         f.render_widget(url, footer_area);
@@ -758,9 +828,9 @@ mod tests {
     use super::{Meter, database_row, draw, latency, scale, wrap};
     use crate::{
         config::{Config, tests::test_config},
-        event::Stage,
+        event::{FastProxy, ServerStatus, Stage},
         proxy::ProxyType,
-        tui::app::{DbProgress, FastProxy, Mode, ProtocolProgress, State, TICKS_PER_SECOND},
+        tui::app::{DbProgress, Mode, ProtocolProgress, State, TICKS_PER_SECOND},
         utils::tests::listen_everywhere,
     };
 
@@ -1315,5 +1385,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn server_config() -> Config {
+        test_config(|raw| raw.mode = crate::raw_config::Mode::Server).await
+    }
+
+    fn serving_state() -> State {
+        let mut state = State { stage: Stage::Waiting, ..checking_state() };
+        state.server = ServerStatus {
+            requests: 12_345,
+            failed: 6,
+            next_update: Some(Duration::from_secs(2_590)),
+            best: vec![
+                FastProxy {
+                    protocol: ProxyType::Socks5,
+                    address: "1.2.3.4:1080".into(),
+                    latency: Duration::from_millis(230),
+                };
+                3
+            ],
+            ..ServerStatus::default()
+        };
+        *state.server.working.get_mut(ProxyType::Http) = 301;
+        *state.server.working.get_mut(ProxyType::Socks5) = 41;
+        state
+    }
+
+    #[tokio::test]
+    async fn the_server_shows_where_to_connect_and_how_it_goes() {
+        let config = server_config().await;
+        let mut state = serving_state();
+        for (width, height) in [(120, 30), (40, 40), (80, 14)] {
+            let screen = render(&config, &state, width, height);
+            for shown in [
+                "Next update in 43:10",
+                "127.0.0.1:8833",
+                "http://127.0.0.1:8833",
+                "342 working",
+                "12,345  6 failed",
+            ] {
+                assert!(screen.contains(shown), "no {shown:?} in\n{screen}");
+            }
+            assert!(!screen.contains("offline"), "{screen}");
+        }
+        assert!(render(&config, &state, 120, 40).contains("Best proxies"));
+
+        state.server.offline = true;
+        let screen = render(&config, &state, 120, 30);
+        assert!(screen.contains("are you offline?"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn an_update_of_the_server_shows_its_progress() {
+        let config = server_config().await;
+        let state = State { stage: Stage::Checking, ..serving_state() };
+        let screen = render(&config, &state, 120, 30);
+        assert!(screen.contains("Scrape \u{2500} Check \u{2500} Save"), "{screen}");
+        assert!(screen.contains("12,480 / 40,213"), "{screen}");
+        assert!(!screen.contains('%'), "{screen}");
     }
 }

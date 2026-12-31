@@ -442,6 +442,8 @@ By default the program finds working proxies, saves them to files and exits. In 
 
    After the first start, give it a minute to find proxies. Later starts begin with the saved ones, if `output.txt` is on in `config.toml`.
 
+In a terminal, the TUI shows the addresses to connect to, the best proxies, how many requests went through and when the sources are read next. Press `q` to stop the server.
+
 The `[server]` section of `config.toml` has the port, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
 
 ### Rotating proxy

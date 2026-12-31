@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZero,
     path::PathBuf,
     sync::Arc,
@@ -82,6 +82,20 @@ impl Default for ServerConfig {
             port: 8833,
             proxy_countries: Vec::new(),
         }
+    }
+}
+
+impl ServerConfig {
+    /// What a person on this computer can open, even if it listens everywhere.
+    pub const fn address(&self) -> SocketAddr {
+        let host = if !self.host.is_unspecified() {
+            self.host
+        } else if self.host.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        };
+        SocketAddr::new(host, self.port)
     }
 }
 

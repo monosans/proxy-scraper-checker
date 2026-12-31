@@ -2,12 +2,13 @@
 //! through the API, or behind a single address through the gateway.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
 
 use color_eyre::eyre::{OptionExt as _, WrapErr as _};
+use compact_str::{CompactString, format_compact};
 use rustls::ClientConfig;
 use tokio::{
     net::TcpListener,
@@ -24,6 +25,11 @@ use crate::{
     proxy::{CheckedProxy, Proxy, ProxyType},
     scraper::parse_saved,
     utils::{grouped, is_container, plural, pretty_error},
+};
+#[cfg(feature = "tui")]
+use crate::{
+    event::{AppEvent, Event, FastProxy, ServerStatus, Stage},
+    tui::app::FASTEST_KEPT,
 };
 
 // How old the pool may get before the sources are gone through again.
@@ -44,7 +50,8 @@ pub struct LastUpdate {
 }
 
 impl LastUpdate {
-    fn next_is_due(self, proxies_now: usize, offline: bool, now: Instant) -> bool {
+    /// How long until the sources are gone through again, if nothing changes.
+    fn next_in(self, proxies_now: usize, offline: bool, now: Instant) -> Duration {
         let interval = if proxies_now == 0 {
             MIN_RETRY_INTERVAL
                 .saturating_mul(2_u32.saturating_pow(self.fruitless))
@@ -54,7 +61,7 @@ impl LastUpdate {
         } else {
             MAX_UPDATE_INTERVAL
         };
-        now.saturating_duration_since(self.finished) >= interval
+        interval.saturating_sub(now.saturating_duration_since(self.finished))
     }
 }
 
@@ -65,6 +72,12 @@ pub struct Server {
     /// Any number, another one in every server.
     pub instance: u64,
     pub last_update: parking_lot::Mutex<Option<LastUpdate>>,
+    /// What clients of the rotating proxy asked for, and how much of it no
+    /// proxy could deliver.
+    pub requests: AtomicUsize,
+    pub failed_requests: AtomicUsize,
+    #[cfg(feature = "tui")]
+    pub events: tokio::sync::mpsc::UnboundedSender<Event>,
 }
 
 impl Server {
@@ -84,8 +97,16 @@ impl Server {
         self: &Arc<Self>,
         mut proxies: Vec<Proxy>,
         token: CancellationToken,
+        #[cfg(feature = "tui")] events: tokio::sync::mpsc::UnboundedSender<Event>,
     ) -> crate::Result<()> {
-        proxies.retain(|proxy| !self.pool.contains(proxy));
+        proxies.retain(|proxy| {
+            let is_new = !self.pool.contains(proxy);
+            #[cfg(feature = "tui")]
+            if !is_new {
+                drop(events.send(Event::App(AppEvent::ProxyChecked(proxy.protocol))));
+            }
+            is_new
+        });
         let max_workers = self
             .config
             .checking
@@ -104,7 +125,7 @@ impl Server {
             },
             token,
             #[cfg(feature = "tui")]
-            tokio::sync::mpsc::unbounded_channel().0,
+            events,
         )
         .await
     }
@@ -142,7 +163,14 @@ impl Server {
         }
         tracing::info!("Starting with the proxies saved in {}", path.display());
         self.open_geo_db().await;
-        self.check(proxies, token).await
+        self.check(
+            proxies,
+            token,
+            // These checks aren't part of an update, which is what is shown.
+            #[cfg(feature = "tui")]
+            tokio::sync::mpsc::unbounded_channel().0,
+        )
+        .await
     }
 
     async fn open_geo_db(&self) {
@@ -155,54 +183,106 @@ impl Server {
         }
     }
 
-    async fn update(self: &Arc<Self>, token: CancellationToken) -> crate::Result<()> {
+    async fn update(self: &Arc<Self>, token: CancellationToken) -> crate::Result<CompactString> {
+        #[cfg(feature = "tui")]
+        self.enter(Stage::Scraping);
         // Windows can't replace a database that is open.
         self.pool.set_geo_db(None);
         let collected = crate::collect(
             Arc::clone(&self.config),
             token.clone(),
             #[cfg(feature = "tui")]
-            tokio::sync::mpsc::unbounded_channel().0,
+            self.events.clone(),
         )
         .await;
         self.open_geo_db().await;
 
-        self.check(collected?, token).await?;
+        self.check(
+            collected?,
+            token,
+            #[cfg(feature = "tui")]
+            self.events.clone(),
+        )
+        .await?;
+        #[cfg(feature = "tui")]
+        self.enter(Stage::Saving);
         self.save().await
     }
 
-    async fn save(&self) -> crate::Result<()> {
+    #[cfg(feature = "tui")]
+    fn enter(&self, stage: Stage) {
+        drop(self.events.send(Event::App(AppEvent::Stage(stage))));
+    }
+
+    #[cfg(feature = "tui")]
+    fn status(&self) -> ServerStatus {
+        let best = self
+            .pool
+            .list(&Filter::default())
+            .into_iter()
+            .take(FASTEST_KEPT)
+            .map(|pooled| FastProxy {
+                protocol: pooled.proxy.protocol,
+                address: format_compact!("{}:{}", pooled.proxy.host, pooled.proxy.port),
+                latency: pooled.latency,
+            })
+            .collect();
+        let offline = self.pool.is_offline();
+        let last_update = *self.last_update.lock();
+        ServerStatus {
+            working: self.pool.count_by_protocol(),
+            offline,
+            best,
+            requests: self.requests.load(std::sync::atomic::Ordering::Relaxed),
+            failed: self.failed_requests.load(std::sync::atomic::Ordering::Relaxed),
+            next_update: last_update
+                .map(|last_update| last_update.next_in(self.pool.len(), offline, Instant::now())),
+        }
+    }
+
+    // Ends when nobody watches, which without the TUI is at once.
+    #[cfg(feature = "tui")]
+    async fn show_status(self: Arc<Self>) {
+        while self.events.send(Event::App(AppEvent::Server(self.status()))).is_ok() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn save(&self) -> crate::Result<CompactString> {
         let proxies = self.pool.list(&Filter::default());
         if proxies.is_empty() {
-            return Ok(());
+            return Ok(CompactString::const_new(output::NOTHING_TO_SAVE));
         }
         let count = proxies.len();
         let location = output::save_proxies(Arc::clone(&self.config), proxies).await?;
-        tracing::info!(
+        let summary = format_compact!(
             "Saved {} working {} to {location}",
             grouped(count),
             plural(count, "proxy", "proxies")
         );
-        Ok(())
+        tracing::info!("{summary}");
+        Ok(summary)
     }
 
     // Ends when the token is cancelled, with everything saved.
-    async fn keep_updated(self: Arc<Self>, token: CancellationToken) -> crate::Result<()> {
+    async fn keep_updated(
+        self: Arc<Self>,
+        token: CancellationToken,
+    ) -> crate::Result<CompactString> {
         if let Err(e) = self.restore(token.clone()).await {
             tracing::warn!("failed to use the saved proxies: {}", pretty_error(&e));
         }
         if token.is_cancelled() {
             // The pool has only some of the proxies that are already saved.
-            return Ok(());
+            return Ok(CompactString::const_new(output::NOTHING_TO_SAVE));
         }
 
         let mut fruitless = 0;
         loop {
-            if let Err(e) = self.update(token.clone()).await {
-                tracing::error!("Update failed: {}", pretty_error(&e));
-            }
-            if token.is_cancelled() {
-                return Ok(());
+            match self.update(token.clone()).await {
+                Ok(summary) if token.is_cancelled() => return Ok(summary),
+                Ok(_) => {}
+                Err(e) => tracing::error!("Update failed: {}", pretty_error(&e)),
             }
 
             let proxies_then = self.pool.len();
@@ -210,7 +290,11 @@ impl Server {
             *self.last_update.lock() = Some(last_update);
             fruitless = if proxies_then == 0 { fruitless.saturating_add(1) } else { 0 };
 
-            while !last_update.next_is_due(self.pool.len(), self.pool.is_offline(), Instant::now())
+            #[cfg(feature = "tui")]
+            self.enter(Stage::Waiting);
+            while !last_update
+                .next_in(self.pool.len(), self.pool.is_offline(), Instant::now())
+                .is_zero()
             {
                 tokio::select! {
                     biased;
@@ -271,19 +355,15 @@ async fn listen(host: IpAddr, port: u16) -> crate::Result<TcpListener> {
     })
 }
 
-pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result<()> {
+pub async fn run(
+    config: Arc<Config>,
+    token: CancellationToken,
+    #[cfg(feature = "tui")] events: tokio::sync::mpsc::UnboundedSender<Event>,
+) -> crate::Result<CompactString> {
     let settings = config.server.clone().ok_or_eyre("not in server mode")?;
     let host = settings.host;
     let listener = listen(host, settings.port).await?;
-    // What a person can open, even if it listens everywhere.
-    let mut address = listener.local_addr()?;
-    if address.ip().is_unspecified() {
-        address.set_ip(if address.is_ipv4() {
-            Ipv4Addr::LOCALHOST.into()
-        } else {
-            Ipv6Addr::LOCALHOST.into()
-        });
-    }
+    let address = settings.address();
     tracing::info!("Rotating proxy: http://{address} or socks5://{address}");
     tracing::info!("API: http://{address}/docs");
 
@@ -301,7 +381,13 @@ pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result
         pool: Pool::default(),
         instance: fastrand::u64(..),
         last_update: parking_lot::Mutex::default(),
+        requests: AtomicUsize::default(),
+        failed_requests: AtomicUsize::default(),
+        #[cfg(feature = "tui")]
+        events,
     });
+    #[cfg(feature = "tui")]
+    tokio::spawn(Arc::clone(&server).show_status());
 
     let check_url = Arc::new(server.check_url()?);
     let tls_backend = http::build_rustls_config(http::TlsProfile::Checking).await?;
@@ -315,7 +401,12 @@ pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result
 
 #[cfg(test)]
 pub mod tests {
-    use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+    use std::{
+        net::SocketAddr,
+        path::PathBuf,
+        sync::{Arc, atomic::AtomicUsize},
+        time::Duration,
+    };
 
     use compact_str::ToCompactString as _;
     use tokio::{
@@ -392,6 +483,10 @@ pub mod tests {
             pool: Pool::default(),
             instance: fastrand::u64(..),
             last_update: parking_lot::Mutex::default(),
+            requests: AtomicUsize::default(),
+            failed_requests: AtomicUsize::default(),
+            #[cfg(feature = "tui")]
+            events: tokio::sync::mpsc::unbounded_channel().0,
         })
     }
 
@@ -415,7 +510,8 @@ pub mod tests {
         let start = Instant::now();
         let due = |update: LastUpdate, proxies_now, offline| {
             let is_due_after = |wait: Duration| {
-                update.next_is_due(proxies_now, offline, start.checked_add(wait).unwrap())
+                let now = start.checked_add(wait).unwrap();
+                update.next_in(proxies_now, offline, now).is_zero()
             };
             [MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, MAX_UPDATE_INTERVAL].map(is_due_after)
         };
@@ -472,7 +568,15 @@ pub mod tests {
         let server = empty_server(|raw| raw.checking.check_url = Some(check_url.clone())).await;
         let (proxy, asked_for) = socks4_proxy().await;
 
-        server.check(vec![proxy], CancellationToken::new()).await.unwrap();
+        server
+            .check(
+                vec![proxy],
+                CancellationToken::new(),
+                #[cfg(feature = "tui")]
+                tokio::sync::mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
         let found = server.pool.list(&Filter::default()).pop().unwrap();
 
         // The checks that keep it in the pool do the same.

@@ -5,7 +5,6 @@
 
 use std::{mem::ManuallyDrop, sync::Arc, time::Duration};
 
-use compact_str::CompactString;
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyModifiers};
 use futures::StreamExt as _;
 use tui_logger::{TuiWidgetEvent, TuiWidgetState};
@@ -13,9 +12,9 @@ use tui_logger::{TuiWidgetEvent, TuiWidgetState};
 use super::view;
 use crate::{
     config::Config,
-    event::{AppEvent, Event, Stage},
+    event::{AppEvent, Event, FastProxy, ServerStatus, Stage},
     ipdb,
-    proxy::{PerProxyType, ProxyType},
+    proxy::PerProxyType,
 };
 
 // Keys, resizes and stage changes redraw at once, so this only paces the
@@ -89,13 +88,6 @@ impl ProtocolProgress {
     }
 }
 
-#[derive(Clone)]
-pub struct FastProxy {
-    pub protocol: ProxyType,
-    pub address: CompactString,
-    pub latency: Duration,
-}
-
 #[derive(Default)]
 pub struct State {
     pub mode: Mode,
@@ -106,10 +98,13 @@ pub struct State {
     pub ticks: u64,
     pub checking_since: u64,
     pub proxies_checked: usize,
+    // Not by checking them, so the speed leaves these out.
+    pub passed_over: usize,
     pub fastest: Vec<FastProxy>,
     pub asn_db: DbProgress,
     pub geo_db: DbProgress,
     pub protocols: PerProxyType<ProtocolProgress>,
+    pub server: ServerStatus,
 }
 
 impl State {
@@ -146,8 +141,13 @@ impl State {
         (self.stage == Stage::Checking && ticks >= MIN_TICKS_FOR_SPEED).then_some(ticks)
     }
 
+    const fn checks_done(&self) -> u64 {
+        self.proxies_checked.saturating_sub(self.passed_over) as u64
+    }
+
     pub fn checks_per_second(&self) -> Option<usize> {
-        let speed = (self.proxies_checked as u64)
+        let speed = self
+            .checks_done()
             .saturating_mul(TICKS_PER_SECOND)
             .checked_div(self.checking_ticks()?)?;
         usize::try_from(speed).ok().filter(|&speed| speed != 0)
@@ -164,7 +164,7 @@ impl State {
             .map(move |protocol| self.protocols.get(protocol).proxies_total)
             .sum();
         let left = total.saturating_sub(self.proxies_checked) as u64;
-        let checked_ticks = (self.proxies_checked as u64).saturating_mul(TICKS_PER_SECOND);
+        let checked_ticks = self.checks_done().saturating_mul(TICKS_PER_SECOND);
         (checked_ticks != 0).then(move || left.saturating_mul(ticks).div_ceil(checked_ticks))
     }
 }
@@ -181,7 +181,7 @@ pub async fn run(
     let mut terminal = ManuallyDrop::new(terminal);
 
     tokio::spawn(tick_event_listener(tx.clone()));
-    tokio::spawn(crossterm_event_listener(tx));
+    tokio::spawn(crossterm_event_listener(tx, config.server.is_some()));
 
     let mut app_state = State::default();
     let logger_state = TuiWidgetState::default();
@@ -226,7 +226,7 @@ async fn tick_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>) {
     }
 }
 
-async fn crossterm_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>) {
+async fn crossterm_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>, is_server: bool) {
     let mut reader = crossterm::event::EventStream::new();
     let mut consecutive_errors: u8 = 0;
 
@@ -258,10 +258,14 @@ async fn crossterm_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>)
     }
     drop(reader);
 
-    tracing::warn!(
-        "Terminal input was lost, so the hotkeys no longer work. The program will exit when the \
-         run finishes."
-    );
+    if is_server {
+        tracing::warn!("Terminal input was lost, so the hotkeys no longer work.");
+    } else {
+        tracing::warn!(
+            "Terminal input was lost, so the hotkeys no longer work. The program will exit when \
+             the run finishes."
+        );
+    }
     drop(tx.send(Event::App(AppEvent::InputLost)));
 }
 
@@ -306,8 +310,17 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
     match app_event {
         AppEvent::Stage(next) => {
             state.stage = next;
-            if next == Stage::Checking {
-                state.checking_since = state.ticks;
+            match next {
+                // The server goes through the sources over and over.
+                Stage::Scraping => {
+                    state.protocols = PerProxyType::default();
+                    state.proxies_checked = 0;
+                }
+                Stage::Checking => {
+                    state.checking_since = state.ticks;
+                    state.passed_over = state.proxies_checked;
+                }
+                Stage::Saving | Stage::Waiting => {}
             }
             redraw_now = true;
         }
@@ -340,11 +353,12 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
             *checked = checked.saturating_add(1);
             state.proxies_checked = state.proxies_checked.saturating_add(1);
         }
-        AppEvent::ProxyWorking { protocol, address, latency } => {
-            let working = &mut state.protocols.get_mut(protocol).proxies_working;
+        AppEvent::ProxyWorking(proxy) => {
+            let working = &mut state.protocols.get_mut(proxy.protocol).proxies_working;
             *working = working.saturating_add(1);
-            state.rank(FastProxy { protocol, address, latency });
+            state.rank(proxy);
         }
+        AppEvent::Server(status) => state.server = status,
         AppEvent::Saved(amount) => {
             state.saved = Some(amount);
         }
@@ -408,7 +422,7 @@ mod tests {
     };
     use crate::{
         config::tests::test_config,
-        event::{AppEvent, Stage},
+        event::{AppEvent, FastProxy, Stage},
         ipdb::DbType,
         proxy::ProxyType,
     };
@@ -418,11 +432,11 @@ mod tests {
         let mut state = State::default();
         let token = CancellationToken::new();
         let working = |millis| {
-            Event::App(AppEvent::ProxyWorking {
+            Event::App(AppEvent::ProxyWorking(FastProxy {
                 protocol: ProxyType::Http,
                 address: "1.1.1.1:80".into(),
                 latency: Duration::from_millis(millis),
-            })
+            }))
         };
 
         for millis in 1..=FASTEST_KEPT as u64 {
@@ -617,11 +631,11 @@ mod tests {
             apply(
                 &mut state,
                 &token,
-                Event::App(AppEvent::ProxyWorking {
+                Event::App(AppEvent::ProxyWorking(FastProxy {
                     protocol: ProxyType::Http,
                     address: "1.1.1.1:80".into(),
                     latency: Duration::from_millis(millis),
-                }),
+                })),
             );
         }
 
@@ -691,5 +705,34 @@ mod tests {
         drop(rx);
 
         ticks.await.unwrap();
+    }
+
+    #[test]
+    fn every_update_of_the_server_starts_its_progress_over() {
+        let mut state = State::default();
+        let token = CancellationToken::new();
+        let checked = || AppEvent::ProxyChecked(ProxyType::Http);
+        for event in [
+            AppEvent::SourcesTotal(ProxyType::Http, 5),
+            checked(),
+            AppEvent::Stage(Stage::Waiting),
+            AppEvent::Stage(Stage::Scraping),
+            AppEvent::TotalProxies(ProxyType::Http, 100),
+            // The server had these two already.
+            checked(),
+            checked(),
+            AppEvent::Stage(Stage::Checking),
+        ] {
+            apply(&mut state, &token, Event::App(event));
+        }
+        let http = state.protocols.get(ProxyType::Http);
+        assert_eq!((http.sources_total, http.proxies_total, http.proxies_checked), (0, 100, 2));
+
+        state.ticks = 20 * TICKS_PER_SECOND;
+        assert_eq!(state.checks_per_second(), None);
+        for _ in 0..40_u8 {
+            apply(&mut state, &token, Event::App(checked()));
+        }
+        assert_eq!(state.checks_per_second(), Some(2));
     }
 }

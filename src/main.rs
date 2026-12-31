@@ -209,9 +209,7 @@ where
     T: output::ProxyRecord,
 {
     if proxies.is_empty() {
-        let summary = compact_str::CompactString::const_new(
-            "No proxies to save - previous results left untouched",
-        );
+        let summary = compact_str::CompactString::const_new(output::NOTHING_TO_SAVE);
         tracing::warn!("{summary}");
         return Ok(summary);
     }
@@ -316,6 +314,33 @@ async fn main_task(
     #[cfg(feature = "tui")]
     drop(tx.send(event::Event::App(event::AppEvent::Done)));
 
+    Ok(summary)
+}
+
+async fn run(
+    config: Arc<config::Config>,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<event::Event>,
+) -> Result<compact_str::CompactString> {
+    if config.server.is_none() {
+        return main_task(
+            config,
+            token,
+            #[cfg(feature = "tui")]
+            tx,
+        )
+        .await;
+    }
+    let summary = server::app::run(
+        config,
+        token,
+        #[cfg(feature = "tui")]
+        tx.clone(),
+    )
+    .await?;
+    // It only ends when asked to, so there is nothing left to look at.
+    #[cfg(feature = "tui")]
+    drop(tx.send(event::Event::App(event::AppEvent::Quit)));
     Ok(summary)
 }
 
@@ -461,7 +486,7 @@ async fn run_with_tui(
     #[cfg(any(unix, windows))]
     watch_signals(&token, &tx);
 
-    let run = main_task(Arc::clone(&config), token.clone(), tx.clone());
+    let run = run(Arc::clone(&config), token.clone(), tx.clone());
     let quit = tx.clone();
     let tui_token = token.clone();
     let tui = async move {
@@ -510,11 +535,7 @@ async fn run_without_tui(
         &tx,
     );
 
-    if config.server.is_some() {
-        return server::app::run(config, token).await;
-    }
-
-    main_task(
+    run(
         config,
         token,
         #[cfg(feature = "tui")]
@@ -544,13 +565,9 @@ async fn main() -> Result<()> {
     let raw_config = raw_config::read_config(&raw_config::get_config_path()).await?;
     let logging_filter = create_logging_filter(raw_config.debug);
 
-    // Under cron or with the output redirected there is nothing to draw on, and
-    // the TUI follows a run that ends.
+    // Under cron or with the output redirected there is nothing to draw on.
     #[cfg(feature = "tui")]
-    if raw_config.mode == raw_config::Mode::Once
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-    {
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         return run_with_tui(raw_config, logging_filter).await;
     }
 

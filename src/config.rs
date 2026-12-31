@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZero,
     path::PathBuf,
     sync::Arc,
@@ -69,7 +69,7 @@ pub struct ServerConfig {
     pub host: IpAddr,
     /// Empty if there is none.
     pub password: compact_str::CompactString,
-    pub port: u16,
+    pub port: NonZero<u16>,
     #[serde(deserialize_with = "raw_config::deserialize_countries")]
     pub proxy_countries: Vec<Country>,
 }
@@ -79,9 +79,23 @@ impl Default for ServerConfig {
         Self {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             password: compact_str::CompactString::const_new(""),
-            port: 8833,
+            port: const { NonZero::new(8833).unwrap() },
             proxy_countries: Vec::new(),
         }
+    }
+}
+
+impl ServerConfig {
+    /// What a person on this computer can open, even if it listens everywhere.
+    pub const fn address(&self) -> SocketAddr {
+        let host = if !self.host.is_unspecified() {
+            self.host
+        } else if self.host.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        };
+        SocketAddr::new(host, self.port.get())
     }
 }
 

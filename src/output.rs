@@ -546,6 +546,8 @@ where
     counts
 }
 
+pub const NOTHING_TO_SAVE: &str = "No proxies to save - previous results left untouched";
+
 pub fn summary(
     config: &Config,
     found: &PerProxyType<usize>,

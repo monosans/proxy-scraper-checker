@@ -7,8 +7,9 @@ use axum::{
     extract::{FromRequestParts, Query, Request, State},
     http::{
         HeaderValue, StatusCode,
-        header::{AUTHORIZATION, CACHE_CONTROL, RETRY_AFTER, WWW_AUTHENTICATE},
+        header::{AUTHORIZATION, CACHE_CONTROL, HOST, RETRY_AFTER, WWW_AUTHENTICATE},
         request::Parts,
+        uri::Authority,
     },
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -109,7 +110,7 @@ pub struct ErrorBody {
 
 #[derive(utoipa::IntoResponses)]
 pub enum ApiError {
-    /// A parameter is wrong.
+    /// Something in the request is wrong.
     #[response(status = 400)]
     BadRequest(ErrorBody),
     /// The server has a password, and it's missing or wrong.
@@ -290,7 +291,12 @@ struct StatusBody {
 
 /// See how many proxies there are.
 #[utoipa::path(get, path = "/status", tag = "JSON",
-    responses((status = 200, body = StatusBody)))]
+    responses(
+        (status = 200, body = StatusBody),
+        (status = 400, body = ErrorBody, description = "Something in the request is wrong."),
+        (status = 401, body = ErrorBody,
+            description = "The server has a password, and it's missing or wrong."),
+    ))]
 async fn get_status(State(server): State<Arc<Server>>) -> Json<StatusBody> {
     let counts = server.pool.count_by_protocol();
     let [http, socks4, socks5] = [ProxyType::Http, ProxyType::Socks4, ProxyType::Socks5]
@@ -314,13 +320,33 @@ async fn get_status(State(server): State<Arc<Server>>) -> Json<StatusBody> {
     })
 }
 
+/// Whether anybody could own this name, unlike an IP address, `localhost` or
+/// what computers and containers are called in their own network.
+fn is_public_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host.rsplit_once('.').is_some_and(|(_, last)| {
+        !matches!(last, "internal" | "local" | "localhost") && host.parse::<Ipv4Addr>().is_err()
+    })
+}
+
 // Browsers ask for the password and then send it along, so the docs need no
 // button for it.
-async fn ask_for_password(
+async fn guard(
     State(server): State<Arc<Server>>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    // A site can point its own name at this computer, and the browser then lets
+    // it read what the server answers. Only a password stops that.
+    if server.settings.password.is_empty()
+        && let Some(host) = request.headers().get(HOST)
+        && Authority::try_from(host.as_bytes()).map_or(true, |host| is_public_name(host.host()))
+    {
+        return Err(ApiError::bad_request(
+            &"use the IP address of this server, or set 'server.password' in its config to reach \
+              it by a domain name",
+        ));
+    }
     let credentials = Credentials::from_headers(request.headers(), &AUTHORIZATION)
         .map_err(|e| ApiError::bad_request(&e))?;
     if credentials.open(&server.settings) {
@@ -331,7 +357,7 @@ async fn ask_for_password(
 }
 
 fn router(server: Arc<Server>) -> axum::Router {
-    let ask_for_password = middleware::from_fn_with_state(Arc::clone(&server), ask_for_password);
+    let guard = middleware::from_fn_with_state(Arc::clone(&server), guard);
     let (router, docs) = OpenApiRouter::with_openapi(Docs::openapi())
         .routes(routes!(get_proxy))
         .routes(routes!(get_proxies))
@@ -351,7 +377,7 @@ fn router(server: Arc<Server>) -> axum::Router {
                 .config(utoipa_swagger_ui::Config::default().try_it_out_enabled(true)),
         )
         .route("/", get(async || Redirect::to("/docs/")))
-        .layer(ask_for_password)
+        .layer(guard)
 }
 
 pub async fn serve(listener: TcpListener, server: Arc<Server>) -> crate::Result<()> {
@@ -367,7 +393,7 @@ mod tests {
         body::{Body, to_bytes},
         http::{
             Request, Response, StatusCode,
-            header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE},
+            header::{AUTHORIZATION, HOST, RETRY_AFTER, WWW_AUTHENTICATE},
         },
     };
     use compact_str::CompactString;
@@ -504,6 +530,32 @@ mod tests {
         let request = request.body(Body::empty()).unwrap();
         let response = router(Arc::clone(&server)).call(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn no_site_can_read_the_answers_by_pointing_its_name_here() {
+        let mut server = server_with(proxies()).await;
+        let status = async |server: &Arc<Server>, host| {
+            let request = Request::get("/proxies").header(HOST, host).body(Body::empty()).unwrap();
+            router(Arc::clone(server)).call(request).await.unwrap().status()
+        };
+        for host in [
+            "127.0.0.1:8000",
+            "192.168.1.10",
+            "[::1]:8000",
+            "localhost:8000",
+            "server:8000",
+            "host.docker.internal:8000",
+            "mypc.local",
+        ] {
+            assert_eq!(status(&server, host).await, StatusCode::OK, "{host}");
+        }
+        for host in ["evil.test:8000", "127.0.0.1.evil.test", "evil.test.", ""] {
+            assert_eq!(status(&server, host).await, StatusCode::BAD_REQUEST, "{host}");
+        }
+
+        Arc::get_mut(&mut server).unwrap().settings.password = "secret".into();
+        assert_eq!(status(&server, "proxies.test").await, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

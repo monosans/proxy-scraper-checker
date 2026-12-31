@@ -504,7 +504,8 @@ By default only your computer can connect.
 
 1. Set `password` in `config.toml`. Without one, strangers will find the server and use it.
 2. Set `host = "0.0.0.0"` in `config.toml`. In Docker, remove `127.0.0.1:` from the ports in `compose.yaml` instead.
-3. Connect with the password. The username is `any`, or [what you want from the proxy](#rotating-proxy):
+3. Restart the program. In Docker, run `docker compose up -d --force-recreate server`.
+4. Connect with the password. The username is `any`, or [what you want from the proxy](#rotating-proxy):
 
    ```bash
    curl -x http://any:password@192.168.1.10:8080 https://ipv4.icanhazip.com

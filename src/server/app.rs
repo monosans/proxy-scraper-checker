@@ -17,7 +17,7 @@ use crate::{
     checker::check_each,
     config::{Config, ServerConfig},
     http, ipdb, output,
-    proxy::Proxy,
+    proxy::{CheckedProxy, Proxy},
     scraper::parse_saved,
     utils::{grouped, is_container, plural, pretty_error},
 };
@@ -58,6 +58,8 @@ pub struct Server {
     pub config: Arc<Config>,
     pub settings: ServerConfig,
     pub pool: Pool,
+    /// Any number, another one in every server.
+    pub instance: u64,
     pub last_update: parking_lot::Mutex<Option<LastUpdate>>,
 }
 
@@ -92,12 +94,32 @@ impl Server {
             self.check_url()?,
             proxies,
             max_workers,
-            move |checked| server.pool.add(checked),
+            move |checked| server.admit(checked),
             token,
             #[cfg(feature = "tui")]
             tokio::sync::mpsc::unbounded_channel().0,
         )
         .await
+    }
+
+    // Without a password, the check of a proxy that is this server works too, and
+    // it would then send its clients in circles.
+    fn admit(self: &Arc<Self>, checked: CheckedProxy) {
+        let settings = &self.settings;
+        if checked.proxy.port != settings.proxy_port
+            || settings.host.is_loopback()
+            || !settings.password.is_empty()
+        {
+            self.pool.add(checked);
+            return;
+        }
+        let server = Arc::clone(self);
+        tokio::spawn(async move {
+            let patience = server.config.checking.connect_timeout;
+            if !gateway::leads_back(&checked.proxy, server.instance, patience).await {
+                server.pool.add(checked);
+            }
+        });
     }
 
     fn check_url(&self) -> crate::Result<url::Url> {
@@ -281,6 +303,7 @@ pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result
         config,
         settings,
         pool: Pool::default(),
+        instance: fastrand::u64(..),
         last_update: parking_lot::Mutex::default(),
     });
 
@@ -305,7 +328,7 @@ pub mod tests {
 
     use super::{
         LastUpdate, MAX_UPDATE_INTERVAL, MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, Pool, Server,
-        ServerConfig, is_ours, listen,
+        ServerConfig, gateway, is_ours, listen,
     };
     use crate::{
         config::tests::{temp_directory, test_config},
@@ -337,6 +360,7 @@ pub mod tests {
             settings: config.server.clone().unwrap(),
             config: Arc::new(config),
             pool: Pool::default(),
+            instance: fastrand::u64(..),
             last_update: parking_lot::Mutex::default(),
         })
     }
@@ -388,6 +412,39 @@ pub mod tests {
             assert!(!is_ours(host, 3128), "{host}");
         }
         assert!(!is_ours("192.0.2.2", server.proxy_port));
+    }
+
+    #[tokio::test]
+    async fn the_gateway_stays_out_of_its_own_pool() {
+        let open_server = async |port| {
+            let mut server = empty_server(|_| {}).await;
+            let settings = &mut Arc::get_mut(&mut server).unwrap().settings;
+            settings.host = "0.0.0.0".parse().unwrap();
+            settings.proxy_port = port;
+            server
+        };
+        let admit = |server: &Arc<Server>, address| {
+            let proxy = http_proxy(address);
+            server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None });
+        };
+
+        let listener = listen("127.0.0.1".parse().unwrap(), 0, "").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = open_server(address.port()).await;
+        tokio::spawn(gateway::serve(listener, Arc::clone(&server)));
+        admit(&server, address);
+        let (stranger, _) = serve(vec![EXIT_IP_REPLY]).await;
+        let other = open_server(stranger.port()).await;
+        admit(&other, stranger);
+        timeout(Duration::from_secs(20), async {
+            while other.pool.len() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.pool.len(), 0);
     }
 
     #[tokio::test]

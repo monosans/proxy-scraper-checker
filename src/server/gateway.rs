@@ -80,10 +80,15 @@ const TLS_HEADER_BYTES: usize = 5;
 const TLS_MESSAGE_HEADER_BYTES: usize = 4;
 const MAX_TLS_RECORD_BYTES: usize = 16 * 1024;
 
+// Tells this server from all the others, see `leads_back`.
+const INSTANCE: HeaderName = HeaderName::from_static("x-instance");
+
 type Body = Either<Incoming, Full<Bytes>>;
 
 struct Session {
     proxy: Arc<Proxy>,
+    // Whether this proxy has got an answer for the session.
+    worked: bool,
     last_used: Instant,
 }
 
@@ -191,11 +196,13 @@ impl Gateway {
 
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
         if request.uri().host().is_none_or(str::is_empty) {
-            return error_response(
+            let mut response = error_response(
                 StatusCode::BAD_REQUEST,
                 "This is a proxy, not a website. Enter this address as an HTTP or SOCKS5 proxy in \
                  your browser or program.",
             );
+            response.headers_mut().insert(INSTANCE, self.server.instance.into());
+            return response;
         }
         let wish = match Credentials::from_headers(request.headers(), &PROXY_AUTHORIZATION) {
             Ok(credentials) if !credentials.open(&self.server.settings) => {
@@ -329,7 +336,7 @@ impl Gateway {
             })
             .await?;
         self.server.pool.report(&proxy, true);
-        stream.write_all(&rest).await?;
+        stream.write_all(&rest).await.inspect_err(|_| self.server.pool.doubt(&proxy))?;
         Ok((stream, answer))
     }
 
@@ -496,6 +503,7 @@ impl Gateway {
                             pool.report(&proxy, false);
                         }
                     }
+                    self.settle(wish, &proxy);
                     return Ok((proxy, value));
                 }
                 Some(Ok((proxy, Err(e)))) => {
@@ -531,33 +539,62 @@ impl Gateway {
             return pool.next(&wish.filter, tried);
         };
         let mut sessions = self.sessions.lock();
-        let next = sessions
-            .get(name)
-            .filter(|session| !tried.contains(&session.proxy))
-            .and_then(|session| pool.get(&session.proxy, &wish.filter))
-            .or_else(|| pool.next(&wish.filter, tried))?;
+        if let Some(session) = sessions.get_mut(name)
+            && !tried.contains(&session.proxy)
+            && let Some(current) = pool.get(&session.proxy, &wish.filter)
+        {
+            session.last_used = Instant::now();
+            return Some(current);
+        }
+        let next = pool.next(&wish.filter, tried)?;
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(name) {
             let oldest = sessions.iter().min_by_key(|(_, session)| session.last_used);
             if let Some(oldest) = oldest.map(|(name, _)| name.clone()) {
                 sessions.remove(&oldest);
             }
         }
-        let session = Session { proxy: Arc::clone(&next.proxy), last_used: Instant::now() };
+        let session =
+            Session { proxy: Arc::clone(&next.proxy), worked: false, last_used: Instant::now() };
         sessions.insert(name.clone(), session);
         drop(sessions);
         Some(next)
     }
 
+    fn settle(&self, wish: &Wish, proxy: &Arc<Proxy>) {
+        if let Some(name) = &wish.session
+            && let Some(session) = self.sessions.lock().get_mut(name)
+            && session.proxy == *proxy
+        {
+            session.worked = true;
+        }
+    }
+
     /// When nothing worked, the site may be to blame, and that's no reason for a
-    /// session to change its proxy.
+    /// session to change its proxy, unless it's already using the new one.
     fn move_back(&self, wish: &Wish, first: &Arc<Proxy>, tried: &[Arc<Proxy>]) {
         if let Some(name) = &wish.session
             && let Some(session) = self.sessions.lock().get_mut(name)
+            && !session.worked
             && tried.contains(&session.proxy)
         {
             session.proxy = Arc::clone(first);
         }
     }
+}
+
+/// Whether this proxy is the server itself, under an address it can't know: that
+/// of a router or of the computer around its container. It gets into the lists
+/// like any other open proxy.
+pub async fn leads_back(proxy: &Proxy, instance: u64, patience: Duration) -> bool {
+    let ask = async {
+        let stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+        let host = format_compact!("{}:{}", proxy.host, proxy.port);
+        let request = Request::get("/").header(HOST, host.as_str()).body(Empty::<Bytes>::new())?;
+        crate::Result::Ok(send(stream, request).await?.headers().get(INSTANCE).cloned())
+    };
+    timeout(patience, ask).await.is_ok_and(|answer| {
+        answer.is_ok_and(|found| found.is_some_and(|found| found == HeaderValue::from(instance)))
+    })
 }
 
 /// Reads until it's clear whether this is the start of a TLS connection.
@@ -694,7 +731,7 @@ mod tests {
         time::{Instant, sleep, timeout},
     };
 
-    use super::{Gateway, MAX_SESSIONS, Wish, client_hello_length, serve};
+    use super::{Gateway, MAX_SESSIONS, Wish, client_hello_length, leads_back, serve};
     use crate::{
         http::tests::{Requests, serve as serve_replies, serve_then_stall},
         proxy::Proxy,
@@ -953,6 +990,37 @@ mod tests {
 
         assert!(first.ends_with('b') && second.ends_with('b'), "{first}\n{second}");
         assert_eq!(requests.last().unwrap().lock().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_leaves_the_session_where_another_one_worked() {
+        let addresses = ["127.0.0.1:1", "127.0.0.1:2"];
+        let proxies = addresses.map(|address| http_proxy(address.parse().unwrap()));
+        let gateway = Gateway::new(server_with(proxies.into()).await);
+        let wish = Wish::parse("session-anna", &[]).unwrap();
+        let choose = |tried: &[_]| gateway.choose(&wish, tried).unwrap().proxy;
+
+        let first = choose(&[]);
+        let tried = [Arc::clone(&first), choose(&[Arc::clone(&first)])];
+        gateway.move_back(&wish, &first, &tried);
+        assert_eq!(choose(&[]).port, first.port);
+
+        let second = choose(&[Arc::clone(&first)]);
+        gateway.settle(&wish, &second);
+        gateway.move_back(&wish, &first, &tried);
+        assert_eq!(choose(&[]).port, second.port);
+    }
+
+    #[tokio::test]
+    async fn the_server_knows_itself_under_any_address() {
+        let server = server_with(vec![]).await;
+        let itself = http_proxy(gateway(&server).await);
+        let twin = http_proxy(gateway(&server_with(vec![]).await).await);
+        let (address, _) = serve_replies(vec![page("a site")]).await;
+        let patience = Duration::from_secs(20);
+        assert!(leads_back(&itself, server.instance, patience).await);
+        assert!(!leads_back(&twin, server.instance, patience).await);
+        assert!(!leads_back(&http_proxy(address), server.instance, patience).await);
     }
 
     #[tokio::test]

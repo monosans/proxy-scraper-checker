@@ -31,6 +31,8 @@ METRICS = [
     ("peak_rss_kb", "peak RSS KB", "lower"),
     ("wall_ms", "wall ms", "lower"),
     ("cpu_ms", "cpu ms", "lower"),
+    # Only the server workload has it: the memory it holds after the load.
+    ("settled_rss_kb", "settled RSS KB", "lower"),
 ]
 
 # A cell whose reps span more than this is not one measurement with noise on
@@ -143,6 +145,8 @@ def summarize(rows: list[dict[str, str]]) -> dict:
             row["alloc_env"],
         )
         cells[key]["peak_rss_kb"].append(float(row["peak_rss_kb"]))
+        if float(row["settled_rss_kb"]):
+            cells[key]["settled_rss_kb"].append(float(row["settled_rss_kb"]))
         cells[key]["wall_ms"].append(float(row["wall_ms"]))
         cells[key]["cpu_ms"].append(
             float(row["cpu_user_ms"]) + float(row["cpu_sys_ms"])
@@ -191,6 +195,8 @@ def job_noise_floors(stats: dict) -> dict[tuple[str, str, str], float]:
         if base is None:
             continue
         for name, _, _ in METRICS:
+            if name not in base or name not in series:
+                continue
             b = base[name].median
             if not b:
                 continue
@@ -270,9 +276,10 @@ def render(stats: dict, out: list[str], floors: dict) -> None:
         # collapses the noise floor onto the 1% fallback and prints an
         # unqualified "win". That n=1 regime is exactly what this module
         # exists to avoid.
+        metrics = [metric for metric in METRICS if metric[0] in stats[sample]]
         header = "| allocator | env | n |"
         divider = "| --- | --- | ---: |"
-        for _, label, _ in METRICS:
+        for _, label, _ in metrics:
             header += f" {label} | spread | vs system |"
             divider += " ---: | ---: | ---: |"
         out.append(header)
@@ -281,7 +288,7 @@ def render(stats: dict, out: list[str], floors: dict) -> None:
         for key in sorted(keys, key=lambda k: (k[5], k[6])):
             cell = stats[key]["wall_ms"]
             line = f"| `{key[5]}` | {key[6]} | {cell.n} |"
-            for name, _, _ in METRICS:
+            for name, _, _ in metrics:
                 c = stats[key][name]
                 line += f" {c.median:.0f} | {c.spread_pct:.1f}%{c.warning} |"
                 if baseline is None or key == baseline:
@@ -293,7 +300,7 @@ def render(stats: dict, out: list[str], floors: dict) -> None:
 
         measured = [
             f"{label} {floors[(platform, workload, name)]:.1f}%"
-            for name, label, _ in METRICS
+            for name, label, _ in metrics
             if (platform, workload, name) in floors
         ]
         if measured:
@@ -305,7 +312,7 @@ def render(stats: dict, out: list[str], floors: dict) -> None:
         else:
             borrowed = ", ".join(
                 f"{label} {floor_for(floors, platform, workload, name):.1f}%"
-                for name, label, _ in METRICS
+                for name, label, _ in metrics
             )
             out.append(
                 "\nNo `_dup` cell on this platform, so between-job noise was "
@@ -356,6 +363,9 @@ def render_mt(stats: dict, out: list[str]) -> None:
         n = min(off["wall_ms"].n, on["wall_ms"].n)
         line = f"| {platform} | {workload} | `{allocator}` | {alloc_env} | {n} |"
         for name, _, _ in METRICS:
+            if name not in off or name not in on:
+                line += " | | |"
+                continue
             line += (
                 f" {off[name].median:.0f} | {on[name].median:.0f} |"
                 f" {delta_cell(on[name], off[name])} |"
@@ -400,6 +410,9 @@ def render_variants(stats: dict, out: list[str]) -> None:
         n = min(series["wall_ms"].n, base["wall_ms"].n)
         line = f"| {key[0]} | {key[3]} | {key[4]} | `{key[5]}` | {key[6]} | {n} |"
         for name, _, _ in METRICS:
+            if name not in base or name not in series:
+                line += " | | |"
+                continue
             line += (
                 f" {base[name].median:.0f} | {series[name].median:.0f} |"
                 f" {delta_cell(series[name], base[name])} |"

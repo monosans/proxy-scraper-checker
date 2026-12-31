@@ -6,9 +6,9 @@
 # Usage: pgo_train.sh EXE [RUNNER...]
 #   RUNNER is a command that runs EXE on another architecture, such as
 #   `docker run ... image`. It must pass PROXY_SCRAPER_CHECKER_CONFIG,
-#   LLVM_PROFILE_FILE and SSL_CERT_FILE through, mount the working directory
-#   at the same path with out/ writable (or bring out/ and the profiles back,
-#   like adb_run.sh), and reach the runner's loopback.
+#   LLVM_PROFILE_FILE and SSL_CERT_FILE through, pass SIGTERM on, mount the
+#   working directory at the same path with out/ writable (or bring out/ and
+#   the profiles back, like adb_run.sh), and share the runner's loopback.
 set -euo pipefail
 # Git Bash on Windows would turn certificate subjects into paths.
 export MSYS2_ARG_CONV_EXCL=/CN=
@@ -74,3 +74,10 @@ if ((working != 300)); then
   echo "The live workload found ${working} working proxies, not 300" >&2
   exit 1
 fi
+
+# The server keeps running, so its clients also stop it. Fewer requests than in
+# the benchmark, as some of the builds run under QEMU.
+echo "::group::server"
+PROXY_SCRAPER_CHECKER_CONFIG=bench/config.server.toml \
+  "${PYTHON:-python3}" bench/server_load.py --requests 600 "$@" "${exe}"
+echo "::endgroup::"

@@ -122,7 +122,8 @@ if (-not (Test-Path $results)) {
   'toolchain', 'allocator', 'alloc_env', 'mt', 'workload', 'wall_ms',
   'cpu_user_ms', 'cpu_sys_ms', 'peak_rss_kb', 'peak_extra_kb',
   'peak_extra_kind', 'major_pf', 'minor_pf', 'pf_kind', 'exit_code',
-  'proxies_checked', 'proxies_out', 'exe_sha', 'thp', 'page_kb'
+  'proxies_checked', 'proxies_out', 'exe_sha', 'thp', 'page_kb',
+  'settled_rss_kb'
   Set-Content -Path $results -Value ($header -join "`t") -Encoding utf8
 }
 
@@ -218,7 +219,8 @@ function Start-TlsServer {
 
 # --- live workload support -------------------------------------------------
 # See allocator_bench_unix.sh: bench/live_server.py on the port of check_url in
-# bench/config.live.toml, and all 300 working proxies pass in every run.
+# bench/config.live.toml, for the server workload too, and all 300 working
+# proxies pass in every run.
 $livePort = 18444
 $liveWorking = 300
 $script:liveProc = $null
@@ -277,9 +279,10 @@ function Start-LiveServer {
 try {
   foreach ($workload in $workloads) {
     if ($workload -eq 'tls' -and -not (Start-TlsServer)) { continue }
-    if ($workload -eq 'live' -and -not (Start-LiveServer)) { continue }
-    # config.live.toml writes to .\out, the others to .\bench-out.
-    $outDir = if ($workload -eq 'live') { 'out' } else { 'bench-out' }
+    $isLive = $workload -in 'live', 'server'
+    if ($isLive -and -not (Start-LiveServer)) { continue }
+    # Their configs write to .\out, the others to .\bench-out.
+    $outDir = if ($isLive) { 'out' } else { 'bench-out' }
 
     foreach ($allocEnv in $allocEnvs) {
       $allocEnvName = $allocEnv.Split(':')[0]
@@ -319,12 +322,28 @@ try {
           }
         }
 
+        # Closed connections keep their ports for two minutes, and the ones of
+        # the last repetition leave too few for this one.
+        while ($workload -eq 'server' -and
+            @(Get-NetTCPConnection -State TimeWait -ErrorAction SilentlyContinue).Count -gt 1000) {
+          Start-Sleep 5
+        }
+
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $p = [System.Diagnostics.Process]::Start($psi)
         # Drain both pipes concurrently; reading one to completion first
         # deadlocks as soon as the other fills its buffer.
         $stdout = $p.StandardOutput.ReadToEndAsync()
         $stderr = $p.StandardError.ReadToEndAsync()
+        $settledKb = 0
+        if ($workload -eq 'server') {
+          # The server needs clients, and somebody to stop it. Killing it loses
+          # nothing: it has saved its proxies before it was ready.
+          & $py bench/server_load.py --settled bench-settled.txt --pid $p.Id
+          $loadExit = $LASTEXITCODE
+          $p.Kill()
+          if ($loadExit -eq 0) { $settledKb = [int64](Get-Content bench-settled.txt -Raw) }
+        }
         $p.WaitForExit()
         $sw.Stop()
 
@@ -339,7 +358,7 @@ try {
           throw "GetProcessTimes failed: $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
         }
 
-        $exitCode = $p.ExitCode
+        $exitCode = if ($workload -eq 'server') { $loadExit } else { $p.ExitCode }
         $log = "bench-$workload-$allocEnvName-$i.log"
         Set-Content -Path $log -Value ($stdout.Result + $stderr.Result) -Encoding utf8
         $p.Dispose()
@@ -396,7 +415,7 @@ try {
           Get-Content $log -Tail 40 | Write-Host
           throw "rep $i wrote no proxies: corpus or config is wrong"
         }
-        if ($workload -eq 'live' -and $outN -ne $liveWorking) {
+        if ($isLive -and $outN -ne $liveWorking) {
           Get-Content $log -Tail 40 | Write-Host
           throw "rep $i found $outN working proxies, not $liveWorking"
         }
@@ -410,11 +429,11 @@ try {
           $cores, $toolchain, $allocator, $allocEnvName, $mt, $workload, $wallMs,
           $userMs, $sysMs, $peakRssKb, $peakCommitKb, 'win_peak_commit', 0,
           $mem.PageFaultCount, 'win_total', $exitCode, $checked, $outN, $exeSha,
-          'n/a', 4) -join "`t"
+          'n/a', 4, $settledKb) -join "`t"
         Add-Content -Path $results -Value $row -Encoding utf8
         $rows += [pscustomobject]@{
           wall = $wallMs; cpu = $userMs + $sysMs
-          rss  = $peakRssKb; commit = $peakCommitKb
+          rss  = $peakRssKb; commit = $peakCommitKb; settled = $settledKb
         }
       }
 
@@ -427,11 +446,13 @@ try {
       $summary = @("### $cellId", '',
         "reps: $($rows.Count) &nbsp;&nbsp; cores: $cores &nbsp;&nbsp; rustc: $toolchain &nbsp;&nbsp; exe: $exeSha", '',
         '| metric | median | MAD |', '| --- | ---: | ---: |')
-      foreach ($metric in @(
+      $metrics = @(
           @{ n = 'wall ms'; v = @($rows.wall) },
           @{ n = 'cpu ms (user+sys)'; v = @($rows.cpu) },
           @{ n = 'peak RSS KB'; v = @($rows.rss) },
-          @{ n = 'peak commit KB'; v = @($rows.commit) })) {
+          @{ n = 'peak commit KB'; v = @($rows.commit) })
+      if ($workload -eq 'server') { $metrics += @{ n = 'settled RSS KB'; v = @($rows.settled) } }
+      foreach ($metric in $metrics) {
         $summary += "| $($metric.n) | $([int](Get-Median $metric.v)) | $([int](Get-Mad $metric.v)) |"
       }
       $summary += ''
@@ -459,7 +480,7 @@ try {
       }
       Stop-TlsServer
     }
-    if ($workload -eq 'live') { Stop-LiveServer }
+    if ($isLive) { Stop-LiveServer }
   }
 }
 finally {

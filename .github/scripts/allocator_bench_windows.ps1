@@ -332,7 +332,9 @@ try {
         if ($workload -eq 'server') {
           # The server needs clients, and somebody to stop it. Killing it loses
           # nothing: it has saved its proxies before it was ready.
-          & $py bench/server_load.py --settled bench-settled.txt --pid $p.Id
+          # A closed connection keeps its port for two minutes on Windows, and
+          # more requests than this use up all 16384 of them over two reps.
+          & $py bench/server_load.py --requests 4000 --settled bench-settled.txt --pid $p.Id
           $loadExit = $LASTEXITCODE
           $p.Kill()
           if ($loadExit -eq 0) { $settledKb = [int64](Get-Content bench-settled.txt -Raw) }

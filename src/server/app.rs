@@ -81,7 +81,7 @@ impl Server {
         mut proxies: Vec<Proxy>,
         token: CancellationToken,
     ) -> crate::Result<()> {
-        proxies.retain(|proxy| !self.pool.contains(proxy) && !is_ours(proxy, &self.settings));
+        proxies.retain(|proxy| !self.pool.contains(proxy));
         let max_workers = self
             .config
             .checking
@@ -106,11 +106,14 @@ impl Server {
     }
 
     // Without a password, the check of a proxy that is this server works too, and
-    // it would then send its clients in circles.
+    // it would then send its clients in circles. On a loopback address no router
+    // can give it another port.
     async fn admit(&self, checked: CheckedProxy) {
-        let is_open = !self.settings.host.is_loopback() && self.settings.password.is_empty();
+        let settings = &self.settings;
+        let may_be_us = settings.password.is_empty()
+            && (!settings.host.is_loopback() || checked.proxy.port == settings.port);
         let patience = self.config.checking.connect_timeout;
-        if !(is_open && gateway::leads_back(&checked.proxy, self.instance, patience).await) {
+        if !(may_be_us && gateway::leads_back(&checked.proxy, self.instance, patience).await) {
             self.pool.add(checked);
         }
     }
@@ -242,16 +245,6 @@ impl Server {
     }
 }
 
-// Lists have proxies on local addresses too, and one of them could be the
-// gateway itself.
-fn is_ours(proxy: &Proxy, server: &ServerConfig) -> bool {
-    proxy.port == server.port
-        && (proxy.host == "localhost"
-            || proxy.host.parse::<Ipv4Addr>().is_ok_and(|ip| {
-                ip.is_loopback() || ip.is_unspecified() || IpAddr::V4(ip) == server.host
-            }))
-}
-
 async fn listen(host: IpAddr, port: u16) -> crate::Result<TcpListener> {
     let address = SocketAddr::new(host, port);
     TcpListener::bind(address).await.wrap_err_with(|| {
@@ -314,7 +307,7 @@ pub mod tests {
 
     use super::{
         LastUpdate, MAX_UPDATE_INTERVAL, MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, Pool, Server,
-        ServerConfig, gateway, is_ours, listen,
+        gateway, listen,
     };
     use crate::{
         config::tests::{temp_directory, test_config},
@@ -386,43 +379,39 @@ pub mod tests {
         assert_eq!(due(fruitless, 0, false), [false, true, true]);
     }
 
-    #[test]
-    fn the_gateway_is_not_its_own_proxy() {
-        let server = ServerConfig { host: "192.0.2.1".parse().unwrap(), ..ServerConfig::default() };
-        let is_ours = |host: &str, port| {
-            let proxy = Proxy { protocol: ProxyType::Http, host: host.into(), port, auth: None };
-            is_ours(&proxy, &server)
-        };
-        for host in ["127.0.0.1", "localhost", "0.0.0.0", "192.0.2.1"] {
-            assert!(is_ours(host, server.port), "{host}");
-            assert!(!is_ours(host, 3128), "{host}");
+    #[tokio::test]
+    async fn the_server_stays_out_of_its_own_pool() {
+        for host in ["127.0.0.1", "0.0.0.0"] {
+            let mut server = empty_server(|_| {}).await;
+            let listener = listen("127.0.0.1".parse().unwrap(), 0).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            // It has this name in some lists.
+            let alias = Proxy { host: "LOCALHOST".into(), ..http_proxy(address) };
+            let settings = &mut Arc::get_mut(&mut server).unwrap().settings;
+            settings.host = host.parse().unwrap();
+            settings.port = address.port();
+            tokio::spawn(gateway::serve(listener, Arc::clone(&server)));
+            let (stranger, _) = serve(vec![EXIT_IP_REPLY]).await;
+
+            for proxy in [http_proxy(address), alias, http_proxy(stranger)] {
+                server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None }).await;
+            }
+
+            assert_eq!(server.pool.len(), 1, "{host}");
+            assert!(server.pool.contains(&http_proxy(stranger)), "{host}");
         }
-        assert!(!is_ours("192.0.2.2", server.port));
     }
 
     #[tokio::test]
-    async fn the_gateway_stays_out_of_its_own_pool() {
+    async fn nobody_gets_a_proxy_before_it_is_clear_whose_it_is() {
         let mut server = empty_server(|_| {}).await;
         Arc::get_mut(&mut server).unwrap().settings.host = "0.0.0.0".parse().unwrap();
-        let listener = listen("127.0.0.1".parse().unwrap(), 0).await.unwrap();
-        let itself = http_proxy(listener.local_addr().unwrap());
-        tokio::spawn(gateway::serve(listener, Arc::clone(&server)));
-        let (stranger, _) = serve(vec![EXIT_IP_REPLY]).await;
-
-        for proxy in [itself, http_proxy(stranger)] {
-            server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None }).await;
-        }
-
-        assert_eq!(server.pool.len(), 1);
-        assert!(server.pool.contains(&http_proxy(stranger)));
-
-        // Nobody gets one before it's clear whose it is.
         let (silent, _held) = serve_then_stall("").await;
         let proxy = http_proxy(silent);
         let admission =
             server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None });
         assert!(timeout(Duration::from_millis(100), admission).await.is_err());
-        assert_eq!(server.pool.len(), 1);
+        assert_eq!(server.pool.len(), 0);
     }
 
     #[tokio::test]
@@ -481,12 +470,6 @@ pub mod tests {
         assert_eq!(saved.trim_end(), format!("http://{proxy}"));
 
         let second = updating_server(output.clone(), source.to_str().unwrap().into()).await;
-        // The port of the server may have changed to one that was saved.
-        let mut third = updating_server(output.clone(), source.to_str().unwrap().into()).await;
-        Arc::get_mut(&mut third).unwrap().settings.port = proxy.port();
-        third.restore(CancellationToken::new()).await.unwrap();
-        assert_eq!(third.pool.len(), 0);
-
         second.restore(CancellationToken::new()).await.unwrap();
         assert!(second.pool.contains(&http_proxy(proxy)));
         assert!(second.is_starting());

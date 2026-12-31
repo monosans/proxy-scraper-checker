@@ -232,6 +232,12 @@ mod tests {
     }
 
     #[test]
+    fn a_server_on_any_free_port_is_an_error() {
+        let config = SHIPPED_CONFIG.replace("port = 8833", "port = 0");
+        assert!(toml::from_str::<RawConfig>(&config).is_err());
+    }
+
+    #[test]
     fn a_mistyped_server_option_is_an_error() {
         let config = SHIPPED_CONFIG.replace("proxy_countries", "proxy_contries");
         assert!(toml::from_str::<RawConfig>(&config).is_err());

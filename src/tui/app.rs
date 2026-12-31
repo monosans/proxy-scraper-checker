@@ -314,6 +314,8 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
                 // The server goes through the sources over and over.
                 Stage::Scraping => {
                     state.protocols = PerProxyType::default();
+                    state.asn_db = DbProgress::default();
+                    state.geo_db = DbProgress::default();
                     state.proxies_checked = 0;
                 }
                 Stage::Checking => {
@@ -715,6 +717,8 @@ mod tests {
         for event in [
             AppEvent::SourcesTotal(ProxyType::Http, 5),
             checked(),
+            AppEvent::IpDbTotal(DbType::Geo, Some(10)),
+            AppEvent::IpDbFinished(DbType::Geo, false),
             AppEvent::Stage(Stage::Waiting),
             AppEvent::Stage(Stage::Scraping),
             AppEvent::TotalProxies(ProxyType::Http, 100),
@@ -727,6 +731,7 @@ mod tests {
         }
         let http = state.protocols.get(ProxyType::Http);
         assert_eq!((http.sources_total, http.proxies_total, http.proxies_checked), (0, 100, 2));
+        assert_eq!((state.geo_db.total, state.geo_db.finished_ok), (0, None));
 
         state.ticks = 20 * TICKS_PER_SECOND;
         assert_eq!(state.checks_per_second(), None);

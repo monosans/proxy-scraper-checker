@@ -252,10 +252,10 @@ impl Gateway {
         })
         .await??;
 
+        self.server.requests.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = self.wait_for_proxies(&wish).await {
-            socks5::reply(&mut client, Reply::GeneralFailure).await?;
-            tracing::warn!("{destination}: {}", pretty_error(&e));
-            return Ok(());
+            self.give_up(&destination, &e);
+            return Ok(socks5::reply(&mut client, Reply::GeneralFailure).await?);
         }
         socks5::reply(&mut client, Reply::Succeeded).await?;
         self.tunnel(client, destination, &wish).await
@@ -306,16 +306,25 @@ impl Gateway {
                 return error_response(StatusCode::BAD_REQUEST, &pretty_error(&e));
             }
         };
+        let destination = request.uri().clone();
+        let is_tunnel = request.method() == Method::CONNECT;
+        if is_tunnel && destination.port().is_none() {
+            return error_response(StatusCode::BAD_REQUEST, "CONNECT needs a port");
+        }
+        if !is_tunnel && destination.scheme() != Some(&Scheme::HTTP) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Only http:// can be asked for directly, everything else needs CONNECT",
+            );
+        }
+
+        self.server.requests.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = self.wait_for_proxies(&wish).await {
-            tracing::warn!("{}: {}", shown(request.uri()), pretty_error(&e));
+            self.give_up(&destination, &e);
             return error_response(StatusCode::SERVICE_UNAVAILABLE, &pretty_error(&e));
         }
 
-        if request.method() == Method::CONNECT {
-            let destination = request.uri().clone();
-            if destination.port().is_none() {
-                return error_response(StatusCode::BAD_REQUEST, "CONNECT needs a port");
-            }
+        if is_tunnel {
             tokio::spawn(async move {
                 let result = match hyper::upgrade::on(request).await {
                     Ok(client) => self.tunnel(TokioIo::new(client), destination, &wish).await,
@@ -328,17 +337,15 @@ impl Gateway {
             return Response::default();
         }
 
-        if request.uri().scheme() != Some(&Scheme::HTTP) {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "Only http:// can be asked for directly, everything else needs CONNECT",
-            );
-        }
-        let destination = shown(request.uri());
         self.forward(request, &wish).await.unwrap_or_else(|e| {
-            tracing::warn!("{destination}: {}", pretty_error(&e));
+            self.give_up(&destination, &e);
             error_response(StatusCode::BAD_GATEWAY, &pretty_error(&e))
         })
+    }
+
+    fn give_up(&self, destination: &Uri, e: &color_eyre::Report) {
+        self.server.failed_requests.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("{}: {}", shown(destination), pretty_error(e));
     }
 
     fn parse_wish(&self, username: &str) -> crate::Result<Wish> {
@@ -377,7 +384,7 @@ impl Gateway {
         let (mut upstream, reply) = match connected {
             Ok(connected) => connected,
             Err(e) => {
-                tracing::warn!("{destination}: {}", pretty_error(&e));
+                self.give_up(&destination, &e);
                 return Ok(());
             }
         };
@@ -564,7 +571,6 @@ impl Gateway {
         F: Fn(Arc<Proxy>) -> Fut,
         Fut: Future<Output = crate::Result<T>> + Send + 'static,
     {
-        self.server.requests.fetch_add(1, Ordering::Relaxed);
         let pool = &self.server.pool;
         let mut attempts = JoinSet::new();
         let mut tried = Vec::new();
@@ -615,7 +621,6 @@ impl Gateway {
             }
         }
 
-        self.server.failed_requests.fetch_add(1, Ordering::Relaxed);
         let Some(first) = tried.first() else {
             return Err(eyre!("no working proxy matches"));
         };
@@ -835,7 +840,11 @@ async fn send(stream: TcpStream, request: Request<Body>) -> crate::Result<Respon
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, sync::Arc, time::Duration};
+    use std::{
+        net::SocketAddr,
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
 
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -1184,6 +1193,42 @@ mod tests {
         assert_eq!(sessions.len(), MAX_SESSIONS);
         assert!(sessions.contains_key("0") && !sessions.contains_key("1"));
         drop(sessions);
+    }
+
+    #[tokio::test]
+    async fn requests_count_as_failed_when_the_client_gets_no_answer() {
+        const POST: &str = "POST http://site.test/ HTTP/1.1\r\nHost: x\r\nContent-Length: \
+                            0\r\nConnection: close\r\n\r\n";
+        const SOCKS5: &str = "\u{5}\u{1}\0\u{5}\u{1}\0\u{3}\u{4}site\0P";
+        const PAGE: &str = "GET http://site.test/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        const NO_PORT: &str = "CONNECT site.test HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        for (request, reply, counts) in [
+            (PAGE, Some(page("hello")), (1, 0)),
+            (PAGE, Some(UNAVAILABLE.into()), (1, 0)),
+            (PAGE, Some(HANG_UP.into()), (1, 1)),
+            (PAGE, None, (1, 1)),
+            (POST, Some(HANG_UP.into()), (1, 1)),
+            (SOCKS5, None, (1, 1)),
+            (NO_PORT, None, (0, 0)),
+        ] {
+            let proxies = match reply {
+                Some(reply) => proxies([vec![reply]]).await.0,
+                None => Vec::new(),
+            };
+            let server = server_with(proxies).await;
+            let mut client = TcpStream::connect(gateway(&server).await).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            timeout(Duration::from_secs(20), client.read_to_end(&mut answer))
+                .await
+                .unwrap()
+                .unwrap();
+            let counted = (
+                server.requests.load(Ordering::Relaxed),
+                server.failed_requests.load(Ordering::Relaxed),
+            );
+            assert_eq!(counted, counts, "{request:?}: {}", String::from_utf8_lossy(&answer));
+        }
     }
 
     #[tokio::test]

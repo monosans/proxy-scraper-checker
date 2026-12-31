@@ -503,7 +503,12 @@ fn outcome(config: &Config, state: &State, width: usize) -> Vec<Line<'static>> {
 }
 
 // What to connect to, and how that goes.
-fn server_lines(config: &Config, server: &ServerConfig, state: &State) -> Vec<Line<'static>> {
+fn server_lines(
+    config: &Config,
+    server: &ServerConfig,
+    state: &State,
+    width: usize,
+) -> Vec<Line<'static>> {
     let working_now: usize = config
         .scraping
         .enabled_protocols
@@ -518,16 +523,29 @@ fn server_lines(config: &Config, server: &ServerConfig, state: &State) -> Vec<Li
         requests.push(gap());
         requests.push(Span::styled(format!("{} failed", grouped(state.server.failed)), warning()));
     }
-    let mut lines = vec![
-        named("Rotating proxy", server.address().to_string()).into(),
-        named("API", format!("http://{}", server.address())).into(),
+    let address = server.address();
+    let mut lines = Vec::new();
+    for (name, value) in
+        [("Rotating proxy", address.to_string()), ("API", format!("http://{address}"))]
+    {
+        let mut line = named(name, value);
+        // Half an address is of no use.
+        if line_width(&line) > width
+            && let Some(value) = line.pop()
+        {
+            lines.push(line.into());
+            line = vec![value];
+        }
+        lines.push(line.into());
+    }
+    lines.extend([
         vec![
             Span::styled(format!("{:<16}", "Proxies"), dim()),
             Span::styled(format!("{} working", grouped(working_now)), working()),
         ]
         .into(),
         requests.into(),
-    ];
+    ]);
     if state.server.offline {
         lines.push(Line::styled("Every proxy fails, are you offline?", warning()));
     }
@@ -582,7 +600,7 @@ fn overview(
         if roomy {
             lines.push(Line::default());
         }
-        lines.extend(server_lines(config, server, state));
+        lines.extend(server_lines(config, server, state, width));
     }
     if roomy {
         lines.push(Line::default());
@@ -1429,6 +1447,8 @@ mod tests {
             }
             assert!(!screen.contains("offline"), "{screen}");
         }
+        let screen = render(&config, &state, 30, 40);
+        assert_eq!(screen.matches("127.0.0.1:8833").count(), 2, "{screen}");
         assert!(render(&config, &state, 120, 40).contains("Best proxies"));
 
         state.server.offline = true;

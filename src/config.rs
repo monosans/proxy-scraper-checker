@@ -69,7 +69,7 @@ pub struct ServerConfig {
     pub host: IpAddr,
     /// Empty if there is none.
     pub password: compact_str::CompactString,
-    pub port: u16,
+    pub port: NonZero<u16>,
     #[serde(deserialize_with = "raw_config::deserialize_countries")]
     pub proxy_countries: Vec<Country>,
 }
@@ -79,7 +79,7 @@ impl Default for ServerConfig {
         Self {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             password: compact_str::CompactString::const_new(""),
-            port: 8833,
+            port: const { NonZero::new(8833).unwrap() },
             proxy_countries: Vec::new(),
         }
     }
@@ -95,7 +95,7 @@ impl ServerConfig {
         } else {
             IpAddr::V6(Ipv6Addr::LOCALHOST)
         };
-        SocketAddr::new(host, self.port)
+        SocketAddr::new(host, self.port.get())
     }
 }
 

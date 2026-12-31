@@ -135,7 +135,7 @@ impl Server {
     // port.
     async fn admit(&self, checked: CheckedProxy) {
         let may_be_us =
-            !self.settings.host.is_loopback() || checked.proxy.port == self.settings.port;
+            !self.settings.host.is_loopback() || checked.proxy.port == self.settings.port.get();
         let patience = self.config.checking.connect_timeout;
         if !(may_be_us && gateway::leads_back(&checked.proxy, self.instance, patience).await) {
             self.pool.add(checked);
@@ -362,7 +362,7 @@ pub async fn run(
 ) -> crate::Result<CompactString> {
     let settings = config.server.clone().ok_or_eyre("not in server mode")?;
     let host = settings.host;
-    let listener = listen(host, settings.port).await?;
+    let listener = listen(host, settings.port.get()).await?;
     let address = settings.address();
     tracing::info!("Rotating proxy: http://{address} or socks5://{address}");
     tracing::info!("API: http://{address}/docs");
@@ -536,7 +536,7 @@ pub mod tests {
             let alias = Proxy { host: "LOCALHOST".into(), ..http_proxy(address) };
             let settings = &mut Arc::get_mut(&mut server).unwrap().settings;
             settings.host = host.parse().unwrap();
-            settings.port = address.port();
+            settings.port = address.port().try_into().unwrap();
             settings.password = password.into();
             tokio::spawn(gateway::serve(listener, Arc::clone(&server)));
             let (stranger, _) = serve(vec![EXIT_IP_REPLY]).await;

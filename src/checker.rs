@@ -59,14 +59,16 @@ fn next_proxy(queue: &parking_lot::Mutex<Vec<Proxy>>) -> Option<Proxy> {
     proxy
 }
 
-async fn resolve_check_url(check_url: &url::Url) -> Vec<SocketAddr> {
+pub async fn resolve_check_url(check_url: &url::Url) -> Vec<SocketAddr> {
     let (Some(host), Some(port)) = (check_url.host_str(), check_url.port_or_known_default()) else {
         return Vec::new();
     };
-    let host = CompactString::new(host);
+    resolve_for_socks4(host.into(), port).await
+}
 
-    // Only SOCKS4 uses these, as it can't name a host, and it can't carry IPv6
-    // either. Every other protocol leaves resolving to the proxy.
+/// Only SOCKS4 needs this, as hardly any of its proxies take a name, and it
+/// can't carry IPv6 either. Every other protocol leaves resolving to the proxy.
+pub async fn resolve_for_socks4(host: CompactString, port: u16) -> Vec<SocketAddr> {
     let lookup = tokio::task::spawn_blocking(move || {
         (host.as_str(), port)
             .to_socket_addrs()
@@ -76,11 +78,6 @@ async fn resolve_check_url(check_url: &url::Url) -> Vec<SocketAddr> {
     if let Ok(Ok(addrs)) = lookup.await { addrs } else { Vec::new() }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the workers share seven handles with the setup around them, which would all become \
-              arguments"
-)]
 pub async fn check_all(
     config: Arc<Config>,
     check_url: url::Url,
@@ -88,9 +85,49 @@ pub async fn check_all(
     token: tokio_util::sync::CancellationToken,
     #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
 ) -> crate::Result<Vec<CheckedProxy>> {
-    let workers_count = config.checking.max_concurrent_checks.min(proxies.len());
+    let checked_proxies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let workers_count = config.checking.max_concurrent_checks;
+    let found = Arc::clone(&checked_proxies);
+    check_each(
+        config,
+        check_url,
+        proxies,
+        workers_count,
+        move |checked| {
+            found.lock().push(checked);
+            std::future::ready(())
+        },
+        token,
+        #[cfg(feature = "tui")]
+        tx,
+    )
+    .await?;
+    Ok(Arc::into_inner(checked_proxies).ok_or_eyre("failed to unwrap Arc")?.into_inner())
+}
+
+// Hands every working proxy to `found` as soon as its check is over. What that
+// does counts as a part of the check.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the workers share seven handles with the setup around them, which would all become \
+              arguments"
+)]
+pub async fn check_each<F, Fut>(
+    config: Arc<Config>,
+    check_url: url::Url,
+    proxies: Vec<Proxy>,
+    max_workers: usize,
+    found: F,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<Event>,
+) -> crate::Result<()>
+where
+    F: Fn(CheckedProxy) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let workers_count = max_workers.min(proxies.len());
     if workers_count == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let prepare = async {
@@ -102,7 +139,7 @@ pub async fn check_all(
 
     let (check_url_addrs, tls_backend) = tokio::select! {
         biased;
-        () = token.cancelled() => return Ok(Vec::new()),
+        () = token.cancelled() => return Ok(()),
         res = prepare => res?,
     };
 
@@ -126,14 +163,14 @@ pub async fn check_all(
 
     let check_url = Arc::new(check_url);
     let queue = Arc::new(parking_lot::Mutex::new(proxies));
-    let checked_proxies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let found = Arc::new(found);
 
     let mut join_set = tokio::task::JoinSet::<()>::new();
     for _ in 0..workers_count {
         let progress = Arc::clone(&progress);
         let check_url = Arc::clone(&check_url);
         let check_url_addrs = Arc::clone(&check_url_addrs);
-        let checked_proxies = Arc::clone(&checked_proxies);
+        let found = Arc::clone(&found);
         let config = Arc::clone(&config);
         let queue = Arc::clone(&queue);
         let tls_backend = tls_backend.clone();
@@ -161,14 +198,10 @@ pub async fn check_all(
                                 address: format_compact!("{}:{}", proxy.host, proxy.port),
                                 latency,
                             })));
-                            checked_proxies.lock().push(CheckedProxy { proxy, latency, exit_ip });
+                            found(CheckedProxy { proxy, latency, exit_ip }).await;
                         }
                         Err(e) if tracing::event_enabled!(tracing::Level::DEBUG) => {
-                            tracing::debug!(
-                                "{}: {}",
-                                proxy.to_compact_string(true),
-                                pretty_error(&e.into())
-                            );
+                            tracing::debug!("{}: {}", proxy.shown(), pretty_error(&e.into()));
                         }
                         Err(_) => {}
                     }
@@ -186,6 +219,7 @@ pub async fn check_all(
     drop(check_url);
     drop(check_url_addrs);
     drop(config);
+    drop(found);
     drop(queue);
     drop(tls_backend);
     drop(token);
@@ -230,7 +264,7 @@ pub async fn check_all(
         }
     }
 
-    Ok(Arc::into_inner(checked_proxies).ok_or_eyre("failed to unwrap Arc")?.into_inner())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -248,7 +282,7 @@ mod tests {
     use crate::{
         config::{Config, tests::test_config},
         http::tests::{serve, serve_then_stall},
-        proxy::{CheckedProxy, Proxy, ProxyType},
+        proxy::{CheckedProxy, Proxy, ProxyAuth, ProxyType},
         raw_config::RawConfig,
         utils::tests::capture_logs,
     };
@@ -328,9 +362,11 @@ mod tests {
         let logs = capture_logs();
         let (address, _) = serve(vec![EXIT_IP_REPLY]).await;
         let working = http_proxy(address);
-        let refusing = refusing_proxy().await;
+        let mut refusing = refusing_proxy().await;
         let expected = working.to_compact_string(false);
         let failed = refusing.to_compact_string(true);
+        refusing.auth =
+            Some(Box::new(ProxyAuth { username: "user".into(), password: "pass".into() }));
         let config = checking_config(|_| {}).await;
         let check_url = config.checking.check_url.clone().unwrap();
         #[cfg(feature = "tui")]

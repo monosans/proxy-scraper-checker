@@ -13,6 +13,8 @@ use crate::{
 const CACHE_DIRECTORY_NAME: &str = "proxy_scraper_checker";
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub type IpDb = maxminddb::Reader<maxminddb::Mmap>;
+
 async fn get_cache_path() -> crate::Result<PathBuf> {
     static CACHE: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
 
@@ -51,7 +53,7 @@ where
     Ok(result?)
 }
 
-async fn open_reader(path: PathBuf) -> crate::Result<maxminddb::Reader<maxminddb::Mmap>> {
+async fn open_reader(path: PathBuf) -> crate::Result<IpDb> {
     tokio::task::spawn_blocking(move || {
         // SAFETY: a mapped file must not change while the reader is alive. This
         // program never writes to a file once it's opened here: a download fills
@@ -141,7 +143,7 @@ impl DbType {
         Ok(())
     }
 
-    pub async fn open_mmap(self) -> crate::Result<maxminddb::Reader<maxminddb::Mmap>> {
+    pub async fn open_mmap(self) -> crate::Result<IpDb> {
         open_reader(self.db_path().await?).await
     }
 
@@ -424,6 +426,20 @@ pub mod tests {
                     &text("subdivisions"),
                     &ARRAY_OF_ONE,
                     &names("Bayern", "Bavaria"),
+                ]
+                .concat(),
+            )
+        }
+
+        // Every IPv4 address is in Germany.
+        pub fn country_database() -> Vec<u8> {
+            database_of(
+                &[
+                    [MAP_OF_ONE].as_slice(),
+                    &text("country"),
+                    &[MAP_OF_ONE],
+                    &text("iso_code"),
+                    &text("DE"),
                 ]
                 .concat(),
             )

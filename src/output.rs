@@ -14,12 +14,10 @@ use serde::ser::SerializeSeq as _;
 
 use crate::{
     config::Config,
-    ipdb,
+    ipdb::{self, IpDb},
     proxy::{CheckedProxy, PerProxyType, Proxy, ProxyAuth, ProxyType, ProxyTypeSet},
     utils::{grouped, is_container, keep_both_errors, plural, pretty_error},
 };
-
-type IpDb = maxminddb::Reader<maxminddb::Mmap>;
 
 const WRITE_BUFFER_BYTES: usize = 128 * 1024;
 

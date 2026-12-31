@@ -1,6 +1,6 @@
 # proxy-scraper-checker
 
-A Rust program that collects HTTP, SOCKS4 and SOCKS5 proxies from public lists and keeps the ones that work. `main` is released as `build-N` as soon as it builds, so it always has to work.
+A Rust program that collects HTTP, SOCKS4 and SOCKS5 proxies from public lists and keeps the ones that work. In server mode (`src/server`) it keeps running and gives them out through an API and a rotating proxy. `main` is released as `build-N` as soon as it builds, so it always has to work.
 
 ## Commands
 

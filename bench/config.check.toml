@@ -13,7 +13,15 @@
 # is resolved relative to the working directory, so run it from the repository
 # root.
 
+mode = "once"
+
 debug = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 8833
+proxy_countries = []
 
 [output]
 path = "./bench-out"

@@ -2,7 +2,7 @@
 name = "proxy-scraper-checker"
 version = "0.1.0"
 edition = "2024"
-description = "Scrapes HTTP, SOCKS4 and SOCKS5 proxies and keeps the ones that work"
+description = "Proxy scraper and checker with a rotating proxy server and an API for HTTP, SOCKS4 and SOCKS5 proxies"
 repository = "https://github.com/monosans/proxy-scraper-checker"
 license = "MIT"
 publish = false
@@ -30,7 +30,14 @@ tui = [
 
 [dependencies]
 async-trait = "=0.1.95"
-color-eyre = "=0.6.5"
+axum = { version = "=0.8.9", default-features = false, features = [
+  "json",
+  "query",
+] }
+base64 = "=0.23.1"
+color-eyre = { version = "=0.6.5", default-features = false, features = [
+  "track-caller",
+] }
 compact_str = { version = "=0.10.0", features = ["serde"] }
 crossterm = { version = "=0.29.0", default-features = false, features = [
   "event-stream",
@@ -44,6 +51,12 @@ futures = { version = "=0.3.34", default-features = false, features = [
 ], optional = true }
 http = "=1.6.0"
 httpdate = "=1.0.4"
+hyper = { version = "=1.13.1", features = ["client", "http1", "server"] }
+hyper-util = { version = "=0.1.22", features = [
+  "client-legacy",
+  "client-proxy",
+  "tokio",
+] }
 ipnet = "=2.12.3"
 itoa = "=1.0.19"
 log = { version = "=0.4.35", features = [
@@ -60,8 +73,18 @@ ratatui = { version = "=0.30.2", default-features = false, features = [
   "layout-cache",
   "std",
 ], optional = true }
-regex = "=1.13.2"
-reqwest = { version = "=0.13.5", features = ["brotli", "gzip", "socks"] }
+regex = { version = "=1.13.2", default-features = false, features = [
+  "perf",
+  "std",
+] }
+reqwest = { version = "=0.13.5", default-features = false, features = [
+  "brotli",
+  "gzip",
+  "http2",
+  "rustls",
+  "socks",
+  "system-proxy",
+] }
 reqwest-middleware = "=0.5.2"
 rlimit = "=0.12.0"
 rustls = { version = "=0.23.49", default-features = false, features = [
@@ -71,14 +94,20 @@ rustls = { version = "=0.23.49", default-features = false, features = [
   "std",
   "tls12",
 ] }
-serde = "=1.0.230"
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+subtle = { version = "=2.6.1", default-features = false }
 tikv-jemallocator = { version = "=0.8.0", default-features = false, optional = true }
 tokio = { version = "=1.55.1", features = [
   "fs",
+  "io-util",
   "macros",
+  "net",
   "parking_lot",
+  "rt",
   "signal",
+  "sync",
+  "time",
 ] }
 tokio-util = "=0.7.20"
 toml = { version = "=1.2.3", default-features = false, features = [
@@ -86,6 +115,7 @@ toml = { version = "=1.2.3", default-features = false, features = [
   "serde",
   "std",
 ] }
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 tracing = { version = "=0.1.45", default-features = false, features = [
   "max_level_debug",
   "release_max_level_debug",
@@ -98,6 +128,17 @@ tui-logger = { version = "=0.18.3", features = [
 unicode-segmentation = { version = "=1.14.0", optional = true }
 unicode-width = { version = "=0.2.3", optional = true }
 url = "=2.5.9"
+utoipa = { version = "=6.0.0", features = [
+  "preserve_order",
+  "preserve_path_order",
+] }
+utoipa-axum = "=0.3.0"
+utoipa-swagger-ui = { version = "=10.0.2", default-features = false, features = [
+  "axum",
+  "gzip",
+  "minified",
+  "vendored",
+] }
 
 [dev-dependencies]
 tokio = { version = "=1.55.1", features = ["test-util"] }

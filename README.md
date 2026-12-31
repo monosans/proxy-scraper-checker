@@ -2,9 +2,9 @@
 
 ![The TUI during a run: per-protocol progress, the fastest proxies so far and logs](assets/tui.png)
 
-A proxy scraper and checker written in Rust.
+A proxy scraper, checker and rotating proxy server written in Rust.
 
-It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each one really works, and writes the survivors out with response times, geolocation and network ownership attached.
+It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each one really works, and writes the survivors out with response times, geolocation and network ownership attached. Or it keeps running and gives your programs working proxies: behind [one address that changes proxies by itself](#rotating-proxy), or through [an API](#api).
 
 ## Features
 
@@ -14,6 +14,7 @@ It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each
 - Each working proxy comes with its response time, and with its exit IP when `check_url` returns one. ASN and city-level geolocation are looked up in offline MaxMind databases, so there are no per-proxy API calls.
 - The interactive TUI follows the run through scraping, checking and saving, with per-protocol results, the fastest proxies so far, speed and time left. It rearranges itself for narrow screens, so it also fits a phone held upright. Without a terminal it prints plain logs, with a progress line every 30 seconds of checking, so it also runs under cron and in Docker.
 - Output is JSON with metadata, plus ready-to-paste plain text lists.
+- In [server mode](#server-mode) it's a rotating proxy for HTTP, HTTPS and SOCKS5 clients and a proxy API with Swagger docs. It keeps checking its proxies, looks for new ones, and replaces a proxy that fails before your program notices.
 
 ## Related
 
@@ -416,6 +417,103 @@ Results land in `./out`; `output.path` is ignored in Docker.
 The binary lands in `target/release/proxy-scraper-checker` on Linux/macOS, or `target\release\proxy-scraper-checker.exe` on Windows.
 
 </details>
+
+## Server mode
+
+By default the program finds working proxies, saves them to files and exits. In server mode it keeps running, keeps the proxies fresh and gives them to your programs.
+
+1. Set `mode = "server"` in `config.toml`. In Docker, skip this step.
+
+2. Start the program as usual. In Docker, start the `server` service from the folder with `compose.yaml`:
+
+   ```bash
+   docker compose build server # on Linux and macOS, add --build-arg UID=$(id -u) --build-arg GID=$(id -g)
+   docker compose up -d server
+   ```
+
+   `docker compose logs -f server` shows what it's doing, and `docker compose stop server` stops it.
+
+3. Try it:
+
+   ```bash
+   curl -x http://127.0.0.1:8833 https://ipv4.icanhazip.com
+   curl http://127.0.0.1:8833/proxy
+   ```
+
+   After the first start, give it a minute to find proxies. Later starts begin with the saved ones, if `output.txt` is on in `config.toml`.
+
+The `[server]` section of `config.toml` has the port, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
+
+### Rotating proxy
+
+Enter `127.0.0.1` and port `8833` as an HTTP or SOCKS5 proxy in your browser or program:
+
+```python
+import requests
+
+proxy = "http://127.0.0.1:8833"
+print(requests.get("https://ipv4.icanhazip.com", proxies={"http": proxy, "https": proxy}).text)
+```
+
+- Every new connection goes out through another proxy. With `http://` sites, every request does.
+- To stay with one proxy, use `session` from the table below.
+- If a proxy fails or is slow to answer, the next one takes over by itself.
+- SOCKS4 proxies are the last resort, unless you ask for them with `protocol-socks4`. Most of them can't look up site names, so the computer with the server does it, and its DNS server sees which sites you open. To never use them, ask for `protocol-http` or `protocol-socks5`, or turn off `scraping.socks4` in `config.toml`.
+- `https://` sites stay encrypted all the way, so a proxy can't read or change them. With `http://` sites it can: never send passwords there.
+
+To choose the proxies, put what you want into the username, joined with `-`.
+
+| Part            | Meaning                                                            |
+| --------------- | ------------------------------------------------------------------ |
+| `country-us,gb` | Only these countries, by two-letter code                           |
+| `protocol-http` | Only this protocol: `http`, `socks4` or `socks5`                   |
+| `max_latency-2` | Only proxies that take at most 2 seconds for a whole request       |
+| `session-anna`  | The same proxy every time while it works. The name can be any word |
+
+For example, a proxy from the US or the UK that stays the same:
+
+```bash
+curl -x http://country-us,gb-session-anna@127.0.0.1:8833 https://ipv4.icanhazip.com
+```
+
+If no proxy matches, you get an error, never a proxy from another country.
+
+### API
+
+Open <http://127.0.0.1:8833/docs> to see and try everything in Swagger. The OpenAPI schema is at `/openapi.json`.
+
+| Address        | What you get                                                       |
+| -------------- | ------------------------------------------------------------------ |
+| `/proxy`       | The next proxy as JSON, with its latency, reliability and country  |
+| `/proxies`     | All working proxies as JSON, the best first                        |
+| `/proxy.txt`   | The next proxy as text, such as `socks5://1.2.3.4:1080`            |
+| `/proxies.txt` | All working proxies as text, one per line                          |
+| `/status`      | How many proxies there are, and how long ago the sources were read |
+
+The first four take `country`, `protocol` and `max_latency`, for example `/proxies.txt?country=US,GB&protocol=socks5`.
+
+### How it stays fresh
+
+- Every proxy is checked again every 30 seconds to 5 minutes, less often the longer it keeps working. The ones that keep failing are dropped.
+- The sources are read again every hour, or sooner when half of the proxies are gone.
+- The fastest and most reliable half of the proxies takes turns.
+
+### Open it to other computers
+
+By default only your computer can connect.
+
+1. Set `password` in `config.toml`. Without one, strangers will find the server and use it.
+2. Set `host = "0.0.0.0"` in `config.toml`. In Docker, remove `127.0.0.1:` from the port in `compose.yaml` instead.
+3. Restart the program. In Docker, run `docker compose up -d --force-recreate server`.
+4. Connect with the password. The username is `any`, or [what you want from the proxy](#rotating-proxy):
+
+   ```bash
+   curl -x http://any:password@192.168.1.10:8833 https://ipv4.icanhazip.com
+   curl -u any:password http://192.168.1.10:8833/proxy
+   ```
+
+> [!WARNING]
+> The password itself travels unencrypted, as with any HTTP or SOCKS5 proxy. Over the internet, connect through a VPN such as Tailscale or WireGuard, or through an SSH tunnel.
 
 ## Verifying downloads
 

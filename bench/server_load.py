@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import logging
 import os
@@ -41,16 +40,20 @@ WORKING = 300
 CLIENTS = 64
 # Every proxy is checked again within 23 to 38 seconds after it's found.
 PAUSE = 35.0
-# Under QEMU the first round of checks takes minutes.
+# Under QEMU the first round of checks takes minutes. A program that somebody
+# else started runs natively, and if it ends nothing here notices.
 READY_TIMEOUT = 900.0
+NATIVE_READY_TIMEOUT = 120.0
 REQUEST_TIMEOUT = 120.0
 
 
 async def api(path: str) -> bytes:
     reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-    writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
-    answer = await reader.read()
-    writer.close()
+    try:
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+        answer = await reader.read()
+    finally:
+        writer.close()
     head, _, body = answer.partition(b"\r\n\r\n")
     if not head.startswith(b"HTTP/1.1 200 "):
         raise ConnectionError(f"{path}: {head[:80]!r}")
@@ -58,14 +61,15 @@ async def api(path: str) -> bytes:
 
 
 async def wait_until_ready(process: subprocess.Popen[bytes] | None) -> None:
-    deadline = time.monotonic() + READY_TIMEOUT
+    deadline = time.monotonic() + (READY_TIMEOUT if process else NATIVE_READY_TIMEOUT)
     status: object = "nothing"
     while time.monotonic() < deadline:
         if process and process.poll() is not None:
             sys.exit(f"the program ended with {process.returncode}")
         try:
-            status = json.loads(await api("/status"))
-        except OSError:
+            left = deadline - time.monotonic()
+            status = json.loads(await asyncio.wait_for(api("/status"), left))
+        except (OSError, asyncio.TimeoutError):
             pass  # not listening yet
         else:
             if status["status"] == "ready":
@@ -117,9 +121,10 @@ async def put_to_work(requests: int) -> None:
         for number in work:
             try:
                 if number % 3 != 2:
-                    await asyncio.wait_for(through_proxy(number, context), REQUEST_TIMEOUT)
+                    request = through_proxy(number, context)
                 else:
-                    await api("/proxies" if number % 30 == 2 else "/proxy")
+                    request = api("/proxies" if number % 30 == 2 else "/proxy")
+                await asyncio.wait_for(request, REQUEST_TIMEOUT)
             except (OSError, ssl.SSLError, asyncio.IncompleteReadError, asyncio.TimeoutError) as e:
                 failed += 1
                 if failed <= 5:
@@ -180,10 +185,10 @@ def main() -> None:
     finally:
         # Only what failed is still running.
         if process and process.poll() is None:
-            if pid:
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGKILL)
+            if args.settled:
+                subprocess.run(["pkill", "-KILL", "-P", str(process.pid)])
             process.kill()
+            process.wait()
 
 
 if __name__ == "__main__":

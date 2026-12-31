@@ -20,8 +20,7 @@ debug = false
 [server]
 host = "127.0.0.1"
 password = ""
-api_port = 8000
-proxy_port = 8080
+port = 8833
 proxy_countries = []
 
 [output]

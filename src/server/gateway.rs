@@ -1,5 +1,6 @@
 //! The rotating proxy: an HTTP and SOCKS5 proxy on one port, which sends every
-//! connection through another proxy of the pool.
+//! connection through another proxy of the pool. What is meant for the server
+//! itself, as from a browser that opens its address, goes to the API.
 //!
 //! Free proxies are slow and fail a lot, and a client shouldn't notice. So the
 //! next proxy is tried as soon as one fails or takes longer than usual, and the
@@ -7,6 +8,7 @@
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
+use axum::body::Body;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use color_eyre::eyre::{WrapErr as _, eyre};
 use compact_str::{CompactString, format_compact};
@@ -18,7 +20,6 @@ use http::{
     },
     uri::Scheme,
 };
-use http_body_util::{Either, Empty, Full};
 use hyper::{
     body::{Body as _, Bytes, Incoming},
     service::service_fn,
@@ -39,6 +40,7 @@ use tokio::{
 use tower_service::Service as _;
 
 use super::{
+    api,
     app::Server,
     auth::{CHALLENGE, Credentials},
     filter::Wish,
@@ -83,8 +85,6 @@ const MAX_TLS_RECORD_BYTES: usize = 16 * 1024;
 // Tells this server from all the others, see `leads_back`.
 const INSTANCE: HeaderName = HeaderName::from_static("x-instance");
 
-type Body = Either<Incoming, Full<Bytes>>;
-
 struct Session {
     proxy: Arc<Proxy>,
     // Whether this proxy has got an answer for the session.
@@ -94,6 +94,7 @@ struct Session {
 
 struct Gateway {
     server: Arc<Server>,
+    api: axum::Router,
     connector: HttpConnector,
     sessions: parking_lot::Mutex<HashMap<CompactString, Session>>,
 }
@@ -132,7 +133,8 @@ impl Gateway {
         connector.set_nodelay(true);
         connector.set_keepalive(Some(KEEP_ALIVE));
         connector.set_connect_timeout(Some(server.config.checking.connect_timeout));
-        Self { server, connector, sessions: parking_lot::Mutex::default() }
+        let api = api::router(Arc::clone(&server));
+        Self { server, api, connector, sessions: parking_lot::Mutex::default() }
     }
 
     async fn handle(self: Arc<Self>, client: TcpStream, address: SocketAddr) {
@@ -180,9 +182,9 @@ impl Gateway {
     }
 
     async fn handle_http(self: Arc<Self>, client: TcpStream) -> crate::Result<()> {
-        let service = service_fn(move |request| {
+        let service = service_fn(move |request: Request<Incoming>| {
             let gateway = Arc::clone(&self);
-            async move { Ok::<_, Infallible>(gateway.answer(request).await) }
+            async move { gateway.answer(request.map(Body::new)).await }
         });
         hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
@@ -194,16 +196,17 @@ impl Gateway {
         Ok(())
     }
 
-    async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
+    async fn answer(self: Arc<Self>, request: Request<Body>) -> Result<Response<Body>, Infallible> {
+        // Only a proxy is told the whole address.
         if request.uri().host().is_none_or(str::is_empty) {
-            let mut response = error_response(
-                StatusCode::BAD_REQUEST,
-                "This is a proxy, not a website. Enter this address as an HTTP or SOCKS5 proxy in \
-                 your browser or program.",
-            );
+            let mut response = self.api.clone().call(request).await?;
             response.headers_mut().insert(INSTANCE, self.server.instance.into());
-            return response;
+            return Ok(response);
         }
+        Ok(self.pass_on(request).await)
+    }
+
+    async fn pass_on(self: Arc<Self>, request: Request<Body>) -> Response<Body> {
         let wish = match Credentials::from_headers(request.headers(), &PROXY_AUTHORIZATION) {
             Ok(credentials) if !credentials.open(&self.server.settings) => {
                 let mut response = error_response(
@@ -242,7 +245,7 @@ impl Gateway {
                     tracing::debug!("{}", pretty_error(&e));
                 }
             });
-            return Response::new(Either::Right(Full::default()));
+            return Response::default();
         }
 
         if request.uri().scheme() != Some(&Scheme::HTTP) {
@@ -355,11 +358,7 @@ impl Gateway {
         Ok((stream, Bytes::new()))
     }
 
-    async fn forward(
-        &self,
-        request: Request<Incoming>,
-        wish: &Wish,
-    ) -> crate::Result<Response<Body>> {
+    async fn forward(&self, request: Request<Body>, wish: &Wish) -> crate::Result<Response<Body>> {
         let (mut head, body) = request.into_parts();
         let destination = head.uri.clone();
         remove_connection_headers(&mut head.headers);
@@ -388,7 +387,7 @@ impl Gateway {
                 let head = prepare(head.clone(), &proxy);
                 let refusal = Arc::clone(&refusal);
                 async move {
-                    let request = Request::from_parts(head?, Empty::<Bytes>::new());
+                    let request = Request::from_parts(head?, Body::empty());
                     let response =
                         timeout(RESPONSE_TIMEOUT, send(stream.await?, request)).await??;
                     let status = response.status();
@@ -586,7 +585,7 @@ pub async fn leads_back(proxy: &Proxy, instance: u64, patience: Duration) -> boo
     let ask = async {
         let stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
         let host = format_compact!("{}:{}", proxy.host, proxy.port);
-        let request = Request::get("/").header(HOST, host.as_str()).body(Empty::<Bytes>::new())?;
+        let request = Request::get("/").header(HOST, host.as_str()).body(Body::empty())?;
         crate::Result::Ok(send(stream, request).await?.headers().get(INSTANCE).cloned())
     };
     timeout(patience, ask).await.is_ok_and(|answer| {
@@ -655,7 +654,7 @@ fn shown(destination: &Uri) -> CompactString {
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response<Body> {
-    let mut response = Response::new(Either::Right(Full::from(format!("{message}\n"))));
+    let mut response = Response::new(Body::from(format!("{message}\n")));
     *response.status_mut() = status;
     response
         .headers_mut()
@@ -701,13 +700,7 @@ fn prepare(mut head: http::request::Parts, proxy: &Proxy) -> crate::Result<http:
     Ok(head)
 }
 
-async fn send<B>(stream: TcpStream, request: Request<B>) -> crate::Result<Response<Body>>
-where
-    B: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
-        + Send
-        + Unpin
-        + 'static,
-{
+async fn send(stream: TcpStream, request: Request<Body>) -> crate::Result<Response<Body>> {
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .preserve_header_case(true)
         .handshake(TokioIo::new(stream))
@@ -718,7 +711,7 @@ where
         return Err(eyre!("the proxy wants a password"));
     }
     remove_connection_headers(response.headers_mut());
-    Ok(response.map(Either::Left))
+    Ok(response.map(Body::new))
 }
 
 #[cfg(test)]
@@ -1066,14 +1059,27 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
         assert!(answer.contains("unknown 'contry'"), "{answer}");
 
-        let opened = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-        let answer = exchange(gateway, opened).await;
-        assert!(answer.contains("This is a proxy, not a website."), "{answer}");
-
         let unencrypted =
             "GET https://site.test/ HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n";
         let answer = exchange(gateway, unencrypted).await;
         assert!(answer.contains("needs CONNECT"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn the_api_is_at_the_address_of_the_proxy() {
+        let (proxies, requests) = proxies([vec![page("hello")]]).await;
+        let gateway = gateway(&server_with(proxies).await).await;
+
+        let opened = "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        let answer = exchange(gateway, opened).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(answer.contains("\"proxies\":1"), "{answer}");
+        assert_eq!(requests.first().unwrap().lock().len(), 0);
+
+        // The same path on a site is none of the API's business.
+        let passed_on =
+            "GET http://site.test/status HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n";
+        assert!(exchange(gateway, passed_on).await.ends_with("hello"));
     }
 
     #[tokio::test]

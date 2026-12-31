@@ -19,7 +19,6 @@ use axum::{
     routing::get,
 };
 use compact_str::{CompactString, ToCompactString as _};
-use tokio::net::TcpListener;
 use utoipa::OpenApi as _;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -37,7 +36,8 @@ use crate::proxy::ProxyType;
         title = "proxy-scraper-checker",
         description = "Working HTTP, SOCKS4 and SOCKS5 proxies, checked all the time.\n\nA \
                        program that takes a proxy address doesn't need this API: give it the \
-                       rotating proxy, `http://127.0.0.1:8080` by default."
+                       address of this page without a path, `http://127.0.0.1:8833` by \
+                       default."
     ),
     // Not picked up from `ApiError` by itself.
     components(schemas(ErrorBody))
@@ -361,7 +361,7 @@ async fn guard(
     }
 }
 
-fn router(server: Arc<Server>) -> axum::Router {
+pub fn router(server: Arc<Server>) -> axum::Router {
     let guard = middleware::from_fn_with_state(Arc::clone(&server), guard);
     let (router, docs) = OpenApiRouter::with_openapi(Docs::openapi())
         .routes(routes!(get_proxy))
@@ -383,11 +383,6 @@ fn router(server: Arc<Server>) -> axum::Router {
         )
         .route("/", get(async || Redirect::to("/docs/")))
         .layer(guard)
-}
-
-pub async fn serve(listener: TcpListener, server: Arc<Server>) -> crate::Result<()> {
-    axum::serve(listener, router(server)).await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -545,18 +540,18 @@ mod tests {
             router(Arc::clone(server)).call(request).await.unwrap().status()
         };
         for host in [
-            "127.0.0.1:8000",
+            "127.0.0.1:8833",
             "192.168.1.10",
-            "[::1]:8000",
-            "[::ffff:127.0.0.1]:8000",
-            "localhost:8000",
-            "server:8000",
-            "host.docker.internal:8000",
+            "[::1]:8833",
+            "[::ffff:127.0.0.1]:8833",
+            "localhost:8833",
+            "server:8833",
+            "host.docker.internal:8833",
             "mypc.local",
         ] {
             assert_eq!(status(&server, host).await, StatusCode::OK, "{host}");
         }
-        for host in ["evil.test:8000", "127.0.0.1.evil.test", "evil.test.", ""] {
+        for host in ["evil.test:8833", "127.0.0.1.evil.test", "evil.test.", ""] {
             assert_eq!(status(&server, host).await, StatusCode::BAD_REQUEST, "{host}");
         }
 

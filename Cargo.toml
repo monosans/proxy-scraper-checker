@@ -31,13 +31,13 @@ tui = [
 [dependencies]
 async-trait = "=0.1.95"
 axum = { version = "=0.8.9", default-features = false, features = [
-  "http1",
   "json",
   "query",
-  "tokio",
 ] }
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
-color-eyre = "=0.6.5"
+color-eyre = { version = "=0.6.5", default-features = false, features = [
+  "track-caller",
+] }
 compact_str = { version = "=0.10.0", features = ["serde"] }
 crossterm = { version = "=0.29.0", default-features = false, features = [
   "event-stream",
@@ -50,7 +50,6 @@ futures = { version = "=0.3.34", default-features = false, features = [
   "std",
 ], optional = true }
 http = "=1.6.0"
-http-body-util = "=0.1.5"
 httpdate = "=1.0.4"
 hyper = { version = "=1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.22", features = [
@@ -74,8 +73,18 @@ ratatui = { version = "=0.30.2", default-features = false, features = [
   "layout-cache",
   "std",
 ], optional = true }
-regex = "=1.13.2"
-reqwest = { version = "=0.13.5", features = ["brotli", "gzip", "socks"] }
+regex = { version = "=1.13.2", default-features = false, features = [
+  "perf",
+  "std",
+] }
+reqwest = { version = "=0.13.5", default-features = false, features = [
+  "brotli",
+  "gzip",
+  "http2",
+  "rustls",
+  "socks",
+  "system-proxy",
+] }
 reqwest-middleware = "=0.5.2"
 rlimit = "=0.12.0"
 rustls = { version = "=0.23.49", default-features = false, features = [

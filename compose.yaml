@@ -24,7 +24,6 @@ services:
       # Only this computer can connect. Without 127.0.0.1 everyone who can reach it can,
       # so set a password in config.toml before removing it.
       # To use another port here, change the first number.
-      - "127.0.0.1:8000:8000" # API
-      - "127.0.0.1:8080:8080" # Rotating proxy
+      - "127.0.0.1:8833:8833"
 volumes:
   proxy_scraper_checker_cache:

@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_mistyped_server_option_is_an_error() {
-        let config = SHIPPED_CONFIG.replace("api_port", "api_prot");
+        let config = SHIPPED_CONFIG.replace("proxy_countries", "proxy_contries");
         assert!(toml::from_str::<RawConfig>(&config).is_err());
     }
 

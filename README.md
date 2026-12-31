@@ -436,22 +436,22 @@ By default the program finds working proxies, saves them to files and exits. In 
 3. Try it:
 
    ```bash
-   curl -x http://127.0.0.1:8080 https://ipv4.icanhazip.com
-   curl http://127.0.0.1:8000/proxy
+   curl -x http://127.0.0.1:8833 https://ipv4.icanhazip.com
+   curl http://127.0.0.1:8833/proxy
    ```
 
    After the first start, give it a minute to find proxies. Later starts begin with the saved ones.
 
-The `[server]` section of `config.toml` has the ports, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
+The `[server]` section of `config.toml` has the port, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
 
 ### Rotating proxy
 
-Enter `127.0.0.1` and port `8080` as an HTTP or SOCKS5 proxy in your browser or program:
+Enter `127.0.0.1` and port `8833` as an HTTP or SOCKS5 proxy in your browser or program:
 
 ```python
 import requests
 
-proxy = "http://127.0.0.1:8080"
+proxy = "http://127.0.0.1:8833"
 print(requests.get("https://ipv4.icanhazip.com", proxies={"http": proxy, "https": proxy}).text)
 ```
 
@@ -472,14 +472,14 @@ To choose the proxies, put what you want into the username, joined with `-`.
 For example, a proxy from the US or the UK that stays the same:
 
 ```bash
-curl -x http://country-us,gb-session-anna@127.0.0.1:8080 https://ipv4.icanhazip.com
+curl -x http://country-us,gb-session-anna@127.0.0.1:8833 https://ipv4.icanhazip.com
 ```
 
 If no proxy matches, you get an error, never a proxy from another country.
 
 ### API
 
-Open <http://127.0.0.1:8000/docs> to see and try everything in Swagger. The OpenAPI schema is at `/openapi.json`.
+Open <http://127.0.0.1:8833/docs> to see and try everything in Swagger. The OpenAPI schema is at `/openapi.json`.
 
 | Address        | What you get                                                       |
 | -------------- | ------------------------------------------------------------------ |
@@ -503,13 +503,13 @@ The first four take `country`, `protocol` and `max_latency`, for example `/proxi
 By default only your computer can connect.
 
 1. Set `password` in `config.toml`. Without one, strangers will find the server and use it.
-2. Set `host = "0.0.0.0"` in `config.toml`. In Docker, remove `127.0.0.1:` from the ports in `compose.yaml` instead.
+2. Set `host = "0.0.0.0"` in `config.toml`. In Docker, remove `127.0.0.1:` from the port in `compose.yaml` instead.
 3. Restart the program. In Docker, run `docker compose up -d --force-recreate server`.
 4. Connect with the password. The username is `any`, or [what you want from the proxy](#rotating-proxy):
 
    ```bash
-   curl -x http://any:password@192.168.1.10:8080 https://ipv4.icanhazip.com
-   curl -u any:password http://192.168.1.10:8000/proxy
+   curl -x http://any:password@192.168.1.10:8833 https://ipv4.icanhazip.com
+   curl -u any:password http://192.168.1.10:8833/proxy
    ```
 
 > [!WARNING]

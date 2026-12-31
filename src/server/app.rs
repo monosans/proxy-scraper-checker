@@ -12,7 +12,7 @@ use rustls::ClientConfig;
 use tokio::{net::TcpListener, task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{api, filter::Filter, gateway, pool::Pool};
+use super::{filter::Filter, gateway, pool::Pool};
 use crate::{
     checker::check_each,
     config::{Config, ServerConfig},
@@ -248,19 +248,19 @@ impl Server {
 // Lists have proxies on local addresses too, and one of them could be the
 // gateway itself.
 fn is_ours(proxy: &Proxy, server: &ServerConfig) -> bool {
-    proxy.port == server.proxy_port
+    proxy.port == server.port
         && (proxy.host == "localhost"
             || proxy.host.parse::<Ipv4Addr>().is_ok_and(|ip| {
                 ip.is_loopback() || ip.is_unspecified() || IpAddr::V4(ip) == server.host
             }))
 }
 
-async fn listen(host: IpAddr, port: u16, option: &str) -> crate::Result<TcpListener> {
+async fn listen(host: IpAddr, port: u16) -> crate::Result<TcpListener> {
     let address = SocketAddr::new(host, port);
     TcpListener::bind(address).await.wrap_err_with(|| {
         format!(
-            "failed to listen on {address}. If another program uses this port, change '{option}' \
-             in config"
+            "failed to listen on {address}. If another program uses this port, change \
+             'server.port' in config"
         )
     })
 }
@@ -268,24 +268,18 @@ async fn listen(host: IpAddr, port: u16, option: &str) -> crate::Result<TcpListe
 pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result<()> {
     let settings = config.server.clone().ok_or_eyre("not in server mode")?;
     let host = settings.host;
-    let (api, gateway) = tokio::try_join!(
-        listen(host, settings.api_port, "server.api_port"),
-        listen(host, settings.proxy_port, "server.proxy_port"),
-    )?;
+    let listener = listen(host, settings.port).await?;
     // What a person can open, even if it listens everywhere.
-    let shown = |listener: &TcpListener| -> crate::Result<SocketAddr> {
-        let mut address = listener.local_addr()?;
-        if address.ip().is_unspecified() {
-            address.set_ip(if address.is_ipv4() {
-                Ipv4Addr::LOCALHOST.into()
-            } else {
-                Ipv6Addr::LOCALHOST.into()
-            });
-        }
-        Ok(address)
-    };
-    tracing::info!("API: http://{}/docs", shown(&api)?);
-    tracing::info!("Rotating proxy: http://{0} or socks5://{0}", shown(&gateway)?);
+    let mut address = listener.local_addr()?;
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    tracing::info!("Rotating proxy: http://{address} or socks5://{address}");
+    tracing::info!("API: http://{address}/docs");
 
     // In a container, who can connect is up to the ports it's given.
     if settings.password.is_empty() && !host.is_loopback() && !is_container().await {
@@ -307,8 +301,7 @@ pub async fn run(config: Arc<Config>, token: CancellationToken) -> crate::Result
     let tls_backend = http::build_rustls_config(http::TlsProfile::Checking).await?;
 
     tokio::select! {
-        result = api::serve(api, Arc::clone(&server)) => result,
-        never = gateway::serve(gateway, Arc::clone(&server)) => never,
+        never = gateway::serve(listener, Arc::clone(&server)) => never,
         never = server.keep_checked(check_url, tls_backend) => never,
         result = Arc::clone(&server).keep_updated(token) => result,
     }
@@ -404,17 +397,17 @@ pub mod tests {
             is_ours(&proxy, &server)
         };
         for host in ["127.0.0.1", "localhost", "0.0.0.0", "192.0.2.1"] {
-            assert!(is_ours(host, server.proxy_port), "{host}");
+            assert!(is_ours(host, server.port), "{host}");
             assert!(!is_ours(host, 3128), "{host}");
         }
-        assert!(!is_ours("192.0.2.2", server.proxy_port));
+        assert!(!is_ours("192.0.2.2", server.port));
     }
 
     #[tokio::test]
     async fn the_gateway_stays_out_of_its_own_pool() {
         let mut server = empty_server(|_| {}).await;
         Arc::get_mut(&mut server).unwrap().settings.host = "0.0.0.0".parse().unwrap();
-        let listener = listen("127.0.0.1".parse().unwrap(), 0, "").await.unwrap();
+        let listener = listen("127.0.0.1".parse().unwrap(), 0).await.unwrap();
         let itself = http_proxy(listener.local_addr().unwrap());
         tokio::spawn(gateway::serve(listener, Arc::clone(&server)));
         let (stranger, _) = serve(vec![EXIT_IP_REPLY]).await;
@@ -431,8 +424,8 @@ pub mod tests {
     async fn a_port_in_use_is_explained() {
         let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = taken.local_addr().unwrap();
-        let error = listen(address.ip(), address.port(), "server.api_port").await.unwrap_err();
-        assert!(error.to_string().contains("change 'server.api_port' in config"), "{error}");
+        let error = listen(address.ip(), address.port()).await.unwrap_err();
+        assert!(error.to_string().contains("change 'server.port' in config"), "{error}");
     }
 
     async fn updating_server(output: PathBuf, source: String) -> Arc<Server> {
@@ -483,9 +476,9 @@ pub mod tests {
         assert_eq!(saved.trim_end(), format!("http://{proxy}"));
 
         let second = updating_server(output.clone(), source.to_str().unwrap().into()).await;
-        // The port of the gateway may have changed to one that was saved.
+        // The port of the server may have changed to one that was saved.
         let mut third = updating_server(output.clone(), source.to_str().unwrap().into()).await;
-        Arc::get_mut(&mut third).unwrap().settings.proxy_port = proxy.port();
+        Arc::get_mut(&mut third).unwrap().settings.port = proxy.port();
         third.restore(CancellationToken::new()).await.unwrap();
         assert_eq!(third.pool.len(), 0);
 

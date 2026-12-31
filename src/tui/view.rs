@@ -502,6 +502,11 @@ fn outcome(config: &Config, state: &State, width: usize) -> Vec<Line<'static>> {
     wrap(&text, width.max(1)).map(move |line| Line::styled(line.to_owned(), style)).collect()
 }
 
+fn working_now(config: &Config, state: &State) -> usize {
+    let enabled = config.scraping.enabled_protocols;
+    enabled.iter().map(|protocol| *state.server.working.get(protocol)).sum()
+}
+
 // What to connect to, and how that goes.
 fn server_lines(
     config: &Config,
@@ -509,20 +514,9 @@ fn server_lines(
     state: &State,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let working_now: usize = config
-        .scraping
-        .enabled_protocols
-        .iter()
-        .map(|protocol| *state.server.working.get(protocol))
-        .sum();
     let named = |name: &str, value: String| {
         vec![Span::styled(format!("{name:<16}"), dim()), Span::raw(value)]
     };
-    let mut requests = named("Requests", grouped(state.server.requests).to_string());
-    if state.server.failed != 0 {
-        requests.push(gap());
-        requests.push(Span::styled(format!("{} failed", grouped(state.server.failed)), warning()));
-    }
     let address = server.address();
     let mut lines = Vec::new();
     for (name, value) in
@@ -538,14 +532,23 @@ fn server_lines(
         }
         lines.push(line.into());
     }
-    lines.extend([
+    lines.push(
         vec![
             Span::styled(format!("{:<16}", "Proxies"), dim()),
-            Span::styled(format!("{} working", grouped(working_now)), working()),
+            Span::styled(format!("{} working", grouped(working_now(config, state))), working()),
         ]
         .into(),
-        requests.into(),
-    ]);
+    );
+    let mut requests = named("Requests", grouped(state.server.requests).to_string());
+    if state.server.failed != 0 {
+        let failed =
+            [gap(), Span::styled(format!("{} failed", grouped(state.server.failed)), warning())];
+        if !fits(&requests, &failed, width) {
+            lines.push(std::mem::take(&mut requests).into());
+        }
+        requests.extend(failed);
+    }
+    lines.push(requests.into());
     if state.server.offline {
         lines.push(Line::styled("Every proxy fails, are you offline?", warning()));
     }
@@ -567,27 +570,27 @@ fn overview(
     };
 
     let enabled = config.scraping.enabled_protocols;
-    let progress = |protocol| {
-        let mut progress = *state.protocols.get(protocol);
-        if config.server.is_some() {
-            progress.proxies_working = *state.server.working.get(protocol);
+    let progress = |protocol| *state.protocols.get(protocol);
+    let row = |name, progress, working_now| {
+        let mut row = protocol_row(name, progress, checked);
+        // The bar shows this update, and the server has other proxies as well.
+        if config.server.is_some() && checked {
+            row.amount = grouped(working_now);
+            row.share = CompactString::default();
         }
-        progress
+        row
     };
     let mut protocols: Vec<_> = enabled
         .iter()
-        .map(|protocol| protocol_row(protocol.as_str_uppercase(), progress(protocol), checked))
+        .map(|protocol| {
+            let working_now = *state.server.working.get(protocol);
+            row(protocol.as_str_uppercase(), progress(protocol), working_now)
+        })
         .collect();
     if protocols.len() > 1 {
         let all =
             enabled.iter().map(progress).fold(ProtocolProgress::default(), ProtocolProgress::plus);
-        protocols.push(protocol_row("All", all, checked));
-    }
-    if config.server.is_some() {
-        // Of all that work now, few come from this update.
-        for row in &mut protocols {
-            row.share = CompactString::default();
-        }
+        protocols.push(row("All", all, working_now(config, state)));
     }
     let databases = database_rows(config, state);
     let columns = Columns::fit(width, protocols.iter().chain(&databases), &headings, stacked);
@@ -840,10 +843,16 @@ pub fn draw(f: &mut Frame<'_>, config: &Config, state: &State, logger_state: &Tu
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
-    use ratatui::{Terminal, backend::TestBackend, style::Color, text::Span};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        buffer::{Buffer, Cell},
+        style::Color,
+        text::Span,
+    };
     use tui_logger::TuiWidgetState;
 
-    use super::{Meter, database_row, draw, latency, scale, wrap};
+    use super::{FILLED, Meter, database_row, draw, latency, scale, wrap};
     use crate::{
         config::{Config, tests::test_config},
         event::{FastProxy, ServerStatus, Stage},
@@ -854,14 +863,17 @@ mod tests {
 
     const MB: usize = 1_000_000;
 
-    fn render(config: &Config, state: &State, width: u16, height: u16) -> String {
+    fn screen(config: &Config, state: &State, width: u16, height: u16) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(move |f| draw(f, config, state, &TuiWidgetState::default())).unwrap();
-        let buffer = terminal.backend().buffer();
-        buffer
+        terminal.backend().buffer().clone()
+    }
+
+    fn render(config: &Config, state: &State, width: u16, height: u16) -> String {
+        screen(config, state, width, height)
             .content()
             .chunks(usize::from(width.max(1)))
-            .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect::<String>())
+            .map(|row| row.iter().map(Cell::symbol).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -1449,6 +1461,9 @@ mod tests {
         }
         let screen = render(&config, &state, 30, 40);
         assert_eq!(screen.matches("127.0.0.1:8833").count(), 2, "{screen}");
+        state.server.failed = 123_456;
+        let screen = render(&config, &state, 30, 40);
+        assert!(screen.contains("123,456 failed"), "{screen}");
         assert!(render(&config, &state, 120, 40).contains("Best proxies"));
 
         state.server.offline = true;
@@ -1464,5 +1479,19 @@ mod tests {
         assert!(screen.contains("Scrape \u{2500} Check \u{2500} Save"), "{screen}");
         assert!(screen.contains("12,480 / 40,213"), "{screen}");
         assert!(!screen.contains('%'), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn the_bar_of_an_update_leaves_out_what_worked_before() {
+        let config = server_config().await;
+        let mut state = State { stage: Stage::Checking, ..serving_state() };
+        let mut passed = |working| {
+            state.protocols.get_mut(ProxyType::Http).proxies_working = working;
+            let screen = screen(&config, &state, 120, 30);
+            let is_passed = |cell: &&Cell| cell.symbol() == FILLED && cell.fg == Color::Green;
+            screen.content().iter().filter(is_passed).count()
+        };
+        assert_eq!(passed(0), 0);
+        assert_ne!(passed(312), 0);
     }
 }

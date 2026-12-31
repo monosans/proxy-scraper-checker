@@ -48,6 +48,8 @@ pub enum AppEvent {
     TotalProxies(ProxyType, usize),
     ProxyChecked(ProxyType),
     ProxyWorking(FastProxy),
+    /// The server has it already, and checks it when its time comes.
+    ProxyKept(ProxyType),
     Server(ServerStatus),
 
     Saved(usize),

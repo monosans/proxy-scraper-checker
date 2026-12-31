@@ -103,7 +103,7 @@ impl Server {
             let is_new = !self.pool.contains(proxy);
             #[cfg(feature = "tui")]
             if !is_new {
-                drop(events.send(Event::App(AppEvent::ProxyChecked(proxy.protocol))));
+                drop(events.send(Event::App(AppEvent::ProxyKept(proxy.protocol))));
             }
             is_new
         });

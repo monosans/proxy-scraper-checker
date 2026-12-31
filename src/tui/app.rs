@@ -14,7 +14,7 @@ use crate::{
     config::Config,
     event::{AppEvent, Event, FastProxy, ServerStatus, Stage},
     ipdb,
-    proxy::PerProxyType,
+    proxy::{PerProxyType, ProxyType},
 };
 
 // Keys, resizes and stage changes redraw at once, so this only paces the
@@ -120,6 +120,17 @@ impl State {
             return;
         }
         self.ticks = self.ticks.saturating_add(1);
+    }
+
+    const fn count_checked(&mut self, proxy_type: ProxyType) {
+        let checked = &mut self.protocols.get_mut(proxy_type).proxies_checked;
+        *checked = checked.saturating_add(1);
+        self.proxies_checked = self.proxies_checked.saturating_add(1);
+    }
+
+    const fn count_working(&mut self, proxy_type: ProxyType) {
+        let working = &mut self.protocols.get_mut(proxy_type).proxies_working;
+        *working = working.saturating_add(1);
     }
 
     fn rank(&mut self, proxy: FastProxy) {
@@ -351,13 +362,14 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
             *total = (*total).max(amount);
         }
         AppEvent::ProxyChecked(proxy_type) => {
-            let checked = &mut state.protocols.get_mut(proxy_type).proxies_checked;
-            *checked = checked.saturating_add(1);
-            state.proxies_checked = state.proxies_checked.saturating_add(1);
+            state.count_checked(proxy_type);
+        }
+        AppEvent::ProxyKept(proxy_type) => {
+            state.count_checked(proxy_type);
+            state.count_working(proxy_type);
         }
         AppEvent::ProxyWorking(proxy) => {
-            let working = &mut state.protocols.get_mut(proxy.protocol).proxies_working;
-            *working = working.saturating_add(1);
+            state.count_working(proxy.protocol);
             state.rank(proxy);
         }
         AppEvent::Server(status) => state.server = status,
@@ -722,15 +734,15 @@ mod tests {
             AppEvent::Stage(Stage::Waiting),
             AppEvent::Stage(Stage::Scraping),
             AppEvent::TotalProxies(ProxyType::Http, 100),
-            // The server had these two already.
-            checked(),
-            checked(),
+            AppEvent::ProxyKept(ProxyType::Http),
+            AppEvent::ProxyKept(ProxyType::Http),
             AppEvent::Stage(Stage::Checking),
         ] {
             apply(&mut state, &token, Event::App(event));
         }
         let http = state.protocols.get(ProxyType::Http);
         assert_eq!((http.sources_total, http.proxies_total, http.proxies_checked), (0, 100, 2));
+        assert_eq!(http.proxies_working, 2);
         assert_eq!((state.geo_db.total, state.geo_db.finished_ok), (0, None));
 
         state.ticks = 20 * TICKS_PER_SECOND;

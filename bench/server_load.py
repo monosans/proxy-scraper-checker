@@ -51,8 +51,20 @@ NATIVE_READY_TIMEOUT = 120.0
 REQUEST_TIMEOUT = 120.0
 
 
+async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    for _ in range(10):
+        try:
+            return await asyncio.open_connection("127.0.0.1", PORT)
+        except OSError as e:
+            # ERROR_DUP_NAME: Windows picked the port of a closed connection. It
+            # picks another one the next time.
+            if getattr(e, "winerror", None) != 52:
+                raise
+    return await asyncio.open_connection("127.0.0.1", PORT)
+
+
 async def api(path: str) -> bytes:
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+    reader, writer = await connect()
     try:
         writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
         answer = await reader.read()
@@ -85,7 +97,7 @@ async def wait_until_ready(process: subprocess.Popen[bytes] | None) -> None:
 
 
 async def through_proxy(number: int, context: ssl.SSLContext) -> None:
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+    reader, writer = await connect()
     try:
         if number % 2:
             writer.write(

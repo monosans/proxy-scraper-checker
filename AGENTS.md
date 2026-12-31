@@ -18,7 +18,7 @@ A real run (`cargo run --release`) connects to thousands of public hosts. Try ch
 ## Conventions
 
 - The terminal interface is optional: the code has to build, lint and pass the tests with and without `--features tui`.
-- An option is in `src/raw_config.rs`, `config.toml` with its description, `config-schema.json` and the four `bench/config.*.toml`, which CI runs. No test checks the schema.
+- An option is in `src/raw_config.rs`, `config.toml` with its description, `config-schema.json` and every `bench/config.*.toml`, which CI runs. No test checks the schema.
 - Proxy lists are long and come from strangers. Expect broken lines, huge responses and slow servers, and don't hold more in memory than needed.
 - To add a source, show in the pull request how many working proxies it brings that the current sources don't have.
 - A dependency goes in `Cargo.toml` as `=x.y.z`. CI fails if its license isn't among the `accepted` ones in `about.toml`.

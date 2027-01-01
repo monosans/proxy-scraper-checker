@@ -12,12 +12,6 @@ mode = "once"
 
 debug = false
 
-[server]
-host = "127.0.0.1"
-password = ""
-port = 8833
-proxy_countries = []
-
 [output]
 path = "./out"
 sort_by_speed = true
@@ -29,6 +23,12 @@ enabled = true
 enabled = true
 include_asn = false
 include_geolocation = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 8833
+proxy_countries = []
 
 [checking]
 check_url = "https://127.0.0.1:18444/"

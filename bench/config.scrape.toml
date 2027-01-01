@@ -17,12 +17,6 @@ mode = "once"
 
 debug = false
 
-[server]
-host = "127.0.0.1"
-password = ""
-port = 8833
-proxy_countries = []
-
 [output]
 path = "./bench-out"
 # natural_sort_key, not the timing order: deterministic, and it exercises the
@@ -36,6 +30,12 @@ enabled = true
 enabled = true
 include_asn = false
 include_geolocation = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 8833
+proxy_countries = []
 
 [checking]
 # Empty = skip checking entirely and output everything scraped.

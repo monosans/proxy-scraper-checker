@@ -48,19 +48,6 @@
   "properties": {
     "mode": { "enum": ["once", "server"] },
     "debug": { "type": "boolean" },
-    "server": {
-      "type": "object",
-      "properties": {
-        "host": { "type": "string", "anyOf": [{ "format": "ipv4" }, { "format": "ipv6" }] },
-        "password": { "type": "string", "maxLength": 255 },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "proxy_countries": {
-          "type": "array",
-          "items": { "type": "string", "pattern": "^[A-Za-z]{2}$" }
-        }
-      },
-      "additionalProperties": false
-    },
     "output": {
       "type": "object",
       "properties": {
@@ -84,6 +71,19 @@
         }
       },
       "required": ["path", "sort_by_speed", "txt", "json"],
+      "additionalProperties": false
+    },
+    "server": {
+      "type": "object",
+      "properties": {
+        "host": { "type": "string", "anyOf": [{ "format": "ipv4" }, { "format": "ipv6" }] },
+        "password": { "type": "string", "maxLength": 255 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "proxy_countries": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z]{2}$" }
+        }
+      },
       "additionalProperties": false
     },
     "checking": {

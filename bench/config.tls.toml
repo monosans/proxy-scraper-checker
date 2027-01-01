@@ -33,12 +33,6 @@ mode = "once"
 
 debug = false
 
-[server]
-host = "127.0.0.1"
-password = ""
-port = 8833
-proxy_countries = []
-
 [output]
 path = "./bench-out"
 sort_by_speed = false
@@ -53,6 +47,12 @@ enabled = true
 # through the allocator.
 include_asn = false
 include_geolocation = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 8833
+proxy_countries = []
 
 [checking]
 # Must match TLS_PORT in the bench scripts and the port baked into

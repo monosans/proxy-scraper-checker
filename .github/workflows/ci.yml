@@ -514,7 +514,7 @@ jobs:
           run: PYTHON=python3.13 bash .github/scripts/pgo_train.sh ./pgo-exe
       # GNU seq is in /usr/gnu/bin on illumos and Solaris.
       - if: ${{ matrix.pgo-vm == 'omnios' }}
-        uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        uses: vmactions/omnios-vm@1995d6b3842e005f2cfde74b9c49d44139fc21cb # v1.3.9
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
         with:

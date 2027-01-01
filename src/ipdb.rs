@@ -16,7 +16,7 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type IpDb = maxminddb::Reader<maxminddb::Mmap>;
 
-async fn get_cache_path() -> crate::Result<PathBuf> {
+pub async fn get_cache_path() -> crate::Result<PathBuf> {
     static CACHE: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
 
     Ok(CACHE

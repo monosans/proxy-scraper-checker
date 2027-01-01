@@ -4,11 +4,18 @@
 //! out of four proxies never worked once. The others work now and then, and one
 //! that did within a day is likely to again.
 
-use std::{hash::BuildHasher as _, time::Duration};
+use std::{
+    hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher},
+    io,
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
-use tokio::time::Instant;
+use color_eyre::eyre::WrapErr as _;
 
-use crate::{HashMap, proxy::Proxy};
+use crate::{
+    HashMap, config::CheckingConfig, ipdb::get_cache_path, proxy::Proxy, utils::pretty_error,
+};
 
 // How long a proxy that worked is checked every time.
 const GOOD_FOR: Duration = Duration::from_hours(24);
@@ -17,35 +24,77 @@ const MAX_FAILURES: u8 = 3;
 // After that it's checked about every sixth time.
 const CHECK_ONE_IN: u8 = 6;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 struct Record {
     failures: u8,
-    worked: Option<Instant>,
+    worked: Option<SystemTime>,
+}
+
+// The same in every run, unlike the hashes of a map.
+fn hash(value: impl std::hash::Hash) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
+
+async fn file_path() -> crate::Result<PathBuf> {
+    Ok(get_cache_path().await?.join("server_history.json"))
 }
 
 /// Keeps a hash in place of each proxy, as there are many.
-#[derive(Default)]
 pub struct History {
     records: HashMap<u64, Record>,
+    // A proxy that failed one check may well pass another.
+    check: u64,
 }
 
 impl History {
+    pub fn new(checking: &CheckingConfig) -> Self {
+        let check = hash((&checking.check_url, checking.timeout, checking.connect_timeout));
+        Self { records: HashMap::default(), check }
+    }
+
+    /// Goes on from where the last run was.
+    pub async fn load(checking: &CheckingConfig) -> Self {
+        let mut history = Self::new(checking);
+        let read = async {
+            match tokio::fs::read(file_path().await?).await {
+                Ok(json) => history.restore(&json),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        };
+        if let Err(e) = read.await {
+            tracing::warn!("failed to read which proxies kept failing: {}", pretty_error(&e));
+        }
+        history
+    }
+
+    fn restore(&mut self, json: &[u8]) -> crate::Result<()> {
+        self.records = serde_json::from_slice(json)?;
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> crate::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&self.records)?)
+    }
+
     fn key(&self, proxy: &Proxy) -> u64 {
-        self.records.hasher().hash_one(proxy)
+        hash((self.check, proxy))
     }
 
     /// Takes out and returns the proxies that aren't due for a check, and forgets
     /// those the sources no longer have. Each one left counts as failed until
     /// `worked` says otherwise.
     pub fn pass_over(&mut self, proxies: &mut Vec<Proxy>) -> Vec<Proxy> {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let mut records = HashMap::with_capacity_and_hasher(proxies.len(), *self.records.hasher());
         let passed_over = proxies
             .extract_if(.., |proxy| {
                 let key = self.key(proxy);
                 let mut record = self.records.get(&key).copied().unwrap_or_default();
-                let worked_lately =
-                    record.worked.is_some_and(|worked| now.duration_since(worked) < GOOD_FOR);
+                // The clock may have been set back since.
+                let worked_lately = record.worked.is_some_and(|worked| {
+                    now.duration_since(worked).unwrap_or_default() < GOOD_FOR
+                });
                 let is_due = worked_lately
                     || record.failures < MAX_FAILURES
                     || fastrand::u8(..CHECK_ONE_IN) == 0;
@@ -61,7 +110,7 @@ impl History {
     }
 
     pub fn worked(&mut self, proxy: &Proxy) {
-        let record = Record { failures: 0, worked: Some(Instant::now()) };
+        let record = Record { failures: 0, worked: Some(SystemTime::now()) };
         self.records.insert(self.key(proxy), record);
     }
 
@@ -71,14 +120,30 @@ impl History {
     }
 }
 
+pub async fn save(json: Vec<u8>) -> crate::Result<()> {
+    let path = file_path().await?;
+    let tmp_path = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp_path, json)
+        .await
+        .wrap_err_with(|| format!("failed to write to file: {}", tmp_path.display()))?;
+    tokio::fs::rename(&tmp_path, &path)
+        .await
+        .wrap_err_with(|| format!("failed to rename {} to {}", tmp_path.display(), path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use tokio::time::advance;
-
     use super::{GOOD_FOR, History, MAX_FAILURES};
-    use crate::proxy::{Proxy, ProxyType};
+    use crate::{
+        config::tests::test_config,
+        proxy::{Proxy, ProxyType},
+    };
+
+    async fn history() -> History {
+        History::new(&test_config(|_| {}).await.checking)
+    }
 
     fn proxies(ports: std::ops::Range<u16>) -> Vec<Proxy> {
         let host = compact_str::CompactString::const_new("192.0.2.1");
@@ -94,9 +159,9 @@ mod tests {
         (due.len(), passed_over)
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn proxies_that_keep_failing_are_checked_less_often() {
-        let mut history = History::default();
+        let mut history = history().await;
         for _ in 0..MAX_FAILURES {
             assert_eq!(go_through(&mut history, 0..6_000), (6_000, 0));
         }
@@ -109,22 +174,24 @@ mod tests {
         assert!((1_700..2_300).contains(&with_new), "{with_new}");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_proxy_that_worked_is_checked_every_time_for_a_day() {
-        let mut history = History::default();
+        let mut history = history().await;
         for proxy in proxies(0..1_000) {
             history.worked(&proxy);
         }
         for _ in 0..10_u8 {
             assert_eq!(go_through(&mut history, 0..1_000), (1_000, 0));
         }
-        advance(GOOD_FOR.saturating_add(Duration::from_secs(1))).await;
+        for record in history.records.values_mut() {
+            record.worked = record.worked.and_then(|worked| worked.checked_sub(GOOD_FOR));
+        }
         assert_ne!(go_through(&mut history, 0..1_000).1, 0);
     }
 
-    #[test]
-    fn what_the_sources_dropped_or_an_outage_hid_starts_over() {
-        let mut history = History::default();
+    #[tokio::test]
+    async fn what_the_sources_dropped_or_an_outage_hid_starts_over() {
+        let mut history = history().await;
         let forget: [fn(&mut History); 2] =
             [|history| drop(history.pass_over(&mut Vec::new())), History::clear];
         for forget in forget {
@@ -134,5 +201,28 @@ mod tests {
             forget(&mut history);
             assert_eq!(go_through(&mut history, 0..1_000), (1_000, 0));
         }
+    }
+
+    #[tokio::test]
+    async fn a_restart_goes_on_from_there_if_the_check_is_the_same() {
+        let mut first = history().await;
+        for _ in 0..MAX_FAILURES {
+            go_through(&mut first, 0..1_000);
+        }
+        for proxy in proxies(0..500) {
+            first.worked(&proxy);
+        }
+        let saved = first.to_json().unwrap();
+
+        let mut second = history().await;
+        second.restore(&saved).unwrap();
+        assert_eq!(go_through(&mut second, 0..500), (500, 0));
+        second.restore(&saved).unwrap();
+        assert!(go_through(&mut second, 500..1_000).1 > 300);
+
+        let patient = test_config(|raw| raw.checking.timeout = Duration::from_secs(99)).await;
+        let mut other = History::new(&patient.checking);
+        other.restore(&saved).unwrap();
+        assert_eq!(go_through(&mut other, 0..1_000), (1_000, 0));
     }
 }

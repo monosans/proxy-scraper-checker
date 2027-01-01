@@ -1,9 +1,6 @@
 //! The HTTP API and its Swagger page.
 
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-};
+use std::{net::IpAddr, sync::Arc};
 
 use axum::{
     Json,
@@ -18,7 +15,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use compact_str::{CompactString, ToCompactString as _};
+use compact_str::CompactString;
 use utoipa::OpenApi as _;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -28,7 +25,11 @@ use super::{
     filter::{Filter, parse_countries, parse_max_latency},
     pool::PooledProxy,
 };
-use crate::proxy::ProxyType;
+use crate::{
+    ipdb::IpDbs,
+    output::{ProxyJson, round},
+    proxy::ProxyType,
+};
 
 #[derive(utoipa::OpenApi)]
 #[openapi(
@@ -44,63 +45,123 @@ use crate::proxy::ProxyType;
 )]
 struct Docs;
 
-/// A proxy that works.
-#[derive(serde::Serialize, utoipa::ToSchema)]
+/// A proxy that works. Apart from `url` and `reliability`, it's the same as in
+/// `proxies.json`.
+#[expect(dead_code, reason = "only describes `ProxyBody`")]
+#[derive(utoipa::ToSchema)]
 #[schema(example = json!({
     "url": "socks5://1.2.3.4:1080",
+    "reliability": 0.83_f64,
     "protocol": "socks5",
-    "host": "1.2.3.4",
-    "port": 1080_u16,
     "username": null,
     "password": null,
-    "latency": 0.42_f64,
-    "reliability": 0.83_f64,
+    "host": "1.2.3.4",
+    "port": 1080_u16,
+    "timeout": 0.42_f64,
     "exit_ip": "5.6.7.8",
-    "country": "US",
+    "asn": {
+        "autonomous_system_number": 12345_u16,
+        "autonomous_system_organization": "Example Networks",
+    },
+    "geolocation": {
+        "country": { "iso_code": "US", "names": { "en": "United States" } },
+        "city": { "names": { "en": "Chicago" } },
+        "location": {
+            "latitude": 41.85_f64,
+            "longitude": -87.65_f64,
+            "time_zone": "America/Chicago",
+        },
+    },
 }))]
-struct ProxyBody {
+struct Proxy {
     /// Ready to paste into a program.
-    #[schema(value_type = String)]
-    url: CompactString,
-    protocol: ProxyType,
-    #[schema(value_type = String)]
-    host: CompactString,
-    port: u16,
-    #[schema(value_type = Option<String>)]
-    username: Option<CompactString>,
-    #[schema(value_type = Option<String>)]
-    password: Option<CompactString>,
-    /// Seconds a whole request takes, on average.
-    latency: f64,
+    url: String,
     /// How likely the next request is to work, from 0 to 1.
     reliability: f64,
+    protocol: ProxyType,
+    username: Option<String>,
+    password: Option<String>,
+    host: String,
+    port: u16,
+    /// Seconds a whole request takes, on average.
+    timeout: f64,
     /// The address sites see.
-    #[schema(value_type = Option<String>, format = Ipv4)]
-    exit_ip: Option<Ipv4Addr>,
-    /// Two-letter code of the country sites see.
-    #[schema(value_type = Option<String>)]
-    country: Option<CompactString>,
+    #[schema(format = Ipv4)]
+    exit_ip: Option<String>,
+    /// Who `exit_ip` belongs to.
+    asn: Option<Asn>,
+    /// Where `exit_ip` is.
+    geolocation: Option<Geolocation>,
 }
 
-fn round(number: f64) -> f64 {
-    (number * 100.0).round() / 100.0_f64
+#[expect(dead_code, reason = "only describes what is sent")]
+#[derive(utoipa::ToSchema)]
+struct Asn {
+    #[schema(nullable = false)]
+    autonomous_system_number: Option<u32>,
+    #[schema(nullable = false)]
+    autonomous_system_organization: Option<String>,
 }
 
-impl From<PooledProxy> for ProxyBody {
-    fn from(pooled: PooledProxy) -> Self {
-        let proxy = &pooled.proxy;
-        let auth = proxy.auth.as_ref();
+/// A `GeoLite2` City record, which can have more fields than these. Those the
+/// database has no data for are left out.
+#[expect(dead_code, reason = "only describes what is sent")]
+#[derive(utoipa::ToSchema)]
+struct Geolocation {
+    #[schema(nullable = false)]
+    continent: Option<Place>,
+    #[schema(nullable = false)]
+    country: Option<Place>,
+    #[schema(nullable = false)]
+    subdivisions: Option<Vec<Place>>,
+    #[schema(nullable = false)]
+    city: Option<Place>,
+    #[schema(nullable = false)]
+    location: Option<Location>,
+}
+
+#[expect(dead_code, reason = "only describes what is sent")]
+#[derive(utoipa::ToSchema)]
+struct Place {
+    /// Two letters for a country, up to three for a subdivision.
+    #[schema(nullable = false)]
+    iso_code: Option<String>,
+    #[schema(nullable = false)]
+    names: Option<Names>,
+}
+
+#[expect(dead_code, reason = "only describes what is sent")]
+#[derive(utoipa::ToSchema)]
+struct Names {
+    #[schema(nullable = false)]
+    en: Option<String>,
+}
+
+#[expect(dead_code, reason = "only describes what is sent")]
+#[derive(utoipa::ToSchema)]
+struct Location {
+    #[schema(nullable = false)]
+    latitude: Option<f64>,
+    #[schema(nullable = false)]
+    longitude: Option<f64>,
+    #[schema(nullable = false)]
+    time_zone: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct ProxyBody<'a> {
+    url: CompactString,
+    reliability: f64,
+    #[serde(flatten)]
+    record: ProxyJson<'a>,
+}
+
+impl<'a> ProxyBody<'a> {
+    fn new(pooled: &'a PooledProxy, ip_dbs: &'a IpDbs) -> Self {
         Self {
-            url: proxy.to_compact_string(true),
-            protocol: proxy.protocol,
-            host: proxy.host.clone(),
-            port: proxy.port,
-            username: auth.map(|auth| auth.username.clone()),
-            password: auth.map(|auth| auth.password.clone()),
-            latency: round(pooled.latency.as_secs_f64()),
+            url: pooled.proxy.to_compact_string(true),
             reliability: round(pooled.reliability),
-            exit_ip: pooled.exit_ip,
-            country: pooled.country.map(|country| country.to_compact_string()),
+            record: ProxyJson::new(pooled, ip_dbs),
         }
     }
 }
@@ -167,8 +228,8 @@ struct FilterQuery {
     /// Only these countries: two-letter codes separated by commas, such as
     /// `US,GB`.
     country: Option<String>,
-    /// Only proxies that take at most this many seconds for a whole request,
-    /// such as `2.5`.
+    /// Only proxies whose `timeout` is at most this many seconds, such as
+    /// `2.5`.
     #[param(value_type = Option<f64>)]
     max_latency: Option<String>,
 }
@@ -216,22 +277,26 @@ fn list(server: &Server, filter: &Filter) -> Result<Vec<PooledProxy>, ApiError> 
 ///
 /// A different one every time: the better half of the proxies takes turns.
 #[utoipa::path(get, path = "/proxy", tag = "JSON", params(FilterQuery),
-    responses((status = 200, body = ProxyBody), ApiError))]
+    responses((status = 200, body = Proxy), ApiError))]
 async fn get_proxy(
     State(server): State<Arc<Server>>,
     filter: Filter,
-) -> Result<Json<ProxyBody>, ApiError> {
-    Ok(Json(next(&server, &filter)?.into()))
+) -> Result<Response, ApiError> {
+    let pooled = next(&server, &filter)?;
+    Ok(Json(ProxyBody::new(&pooled, &server.pool.ip_dbs())).into_response())
 }
 
 /// Get all proxies, the best first.
 #[utoipa::path(get, path = "/proxies", tag = "JSON", params(FilterQuery),
-    responses((status = 200, body = Vec<ProxyBody>), ApiError))]
+    responses((status = 200, body = Vec<Proxy>), ApiError))]
 async fn get_proxies(
     State(server): State<Arc<Server>>,
     filter: Filter,
-) -> Result<Json<Vec<ProxyBody>>, ApiError> {
-    Ok(Json(list(&server, &filter)?.into_iter().map(Into::into).collect()))
+) -> Result<Response, ApiError> {
+    let proxies = list(&server, &filter)?;
+    let ip_dbs = server.pool.ip_dbs();
+    let body: Vec<_> = proxies.iter().map(|pooled| ProxyBody::new(pooled, &ip_dbs)).collect();
+    Ok(Json(body).into_response())
 }
 
 /// Get the next proxy as text.
@@ -388,7 +453,7 @@ pub fn router(server: Arc<Server>) -> axum::Router {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
     use axum::{
         body::{Body, to_bytes},
@@ -403,6 +468,7 @@ mod tests {
 
     use super::{Server, router};
     use crate::{
+        ipdb::{DbType, IpDbs, tests::cache},
         proxy::{CheckedProxy, Proxy, ProxyAuth, ProxyType},
         server::app::tests::{empty_server, server_with},
     };
@@ -453,15 +519,16 @@ mod tests {
             first,
             json!({
                 "url": "http://192.0.2.1:80",
+                "reliability": 0.5_f64,
                 "protocol": "http",
-                "host": "192.0.2.1",
-                "port": 80_u16,
                 "username": null,
                 "password": null,
-                "latency": 0.1_f64,
-                "reliability": 0.5_f64,
+                "host": "192.0.2.1",
+                "port": 80_u16,
+                "timeout": 0.1_f64,
                 "exit_ip": null,
-                "country": null,
+                "asn": null,
+                "geolocation": null,
             })
         );
         let (status, second) = text(&server, "/proxy.txt").await;
@@ -471,6 +538,25 @@ mod tests {
         );
         let (_, third) = json(&server, "/proxy").await;
         assert_eq!(first, third);
+    }
+
+    #[tokio::test]
+    async fn exit_ips_are_looked_up() {
+        let _cache = cache::take().await;
+        let path = cache::database_path(DbType::Geo).await;
+        std::fs::write(path, cache::city_database()).unwrap();
+        let server = empty_server(|_| {}).await;
+        server.pool.set_ip_dbs(IpDbs::open(&server.config).await);
+        for proxy in proxies() {
+            let exit_ip = Some(Ipv4Addr::new(192, 0, 2, 3));
+            server.pool.add(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip });
+        }
+        for (path, city) in
+            [("/proxy", "/geolocation/city/names/en"), ("/proxies", "/1/geolocation/city/names/en")]
+        {
+            let (_, body) = json(&server, path).await;
+            assert_eq!(body.pointer(city).unwrap(), "Munich");
+        }
     }
 
     #[tokio::test]
@@ -634,7 +720,7 @@ mod tests {
             }
         }
 
-        assert_described(&docs, "ProxyBody", &json(&server, "/proxy").await.1);
+        assert_described(&docs, "Proxy", &json(&server, "/proxy").await.1);
         assert_described(&docs, "StatusBody", &json(&server, "/status").await.1);
         assert_described(&docs, "ErrorBody", &json(&server, "/proxy?country=US").await.1);
     }

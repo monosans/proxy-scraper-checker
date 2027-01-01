@@ -17,7 +17,7 @@ use tokio::{sync::Notify, time::Instant};
 use super::filter::{Country, Filter};
 use crate::{
     HashMap,
-    ipdb::IpDb,
+    ipdb::IpDbs,
     output::ProxyRecord,
     proxy::{CheckedProxy, PerProxyType, Proxy},
 };
@@ -99,7 +99,7 @@ struct State {
     turn: u64,
     // How many times a proxy worked, whichever it was.
     successes: u64,
-    geo_db: Option<IpDb>,
+    ip_dbs: Arc<IpDbs>,
     // How likely the proxies are to have failed this many times in a row on
     // their own. Any that works starts the row over.
     failing_chance: f64,
@@ -112,7 +112,7 @@ impl Default for State {
             entries: HashMap::default(),
             turn: 0,
             successes: 0,
-            geo_db: None,
+            ip_dbs: Arc::default(),
             failing_chance: 1.0,
             offline: false,
         }
@@ -148,7 +148,7 @@ impl State {
     }
 
     fn country_of(&self, exit_ip: Option<Ipv4Addr>) -> Option<Country> {
-        let entry = self.geo_db.as_ref()?.lookup(IpAddr::V4(exit_ip?)).ok()?;
+        let entry = self.ip_dbs.geo.as_ref()?.lookup(IpAddr::V4(exit_ip?)).ok()?;
         entry.decode_path::<&str>(&maxminddb::path!["country", "iso_code"]).ok()??.parse().ok()
     }
 }
@@ -161,6 +161,7 @@ pub struct PooledProxy {
     pub proxy: Arc<Proxy>,
     pub latency: Duration,
     pub exit_ip: Option<Ipv4Addr>,
+    #[cfg(feature = "tui")]
     pub country: Option<Country>,
     pub reliability: f64,
 }
@@ -171,6 +172,7 @@ impl PooledProxy {
             proxy: Arc::clone(proxy),
             latency: entry.latency,
             exit_ip: entry.exit_ip,
+            #[cfg(feature = "tui")]
             country: entry.country,
             reliability: entry.reliability,
         }
@@ -427,11 +429,8 @@ impl Pool {
                     .latency
                     .mul_f64(1.0_f64.algebraic_sub(LEARNING_RATE))
                     .saturating_add(latency.mul_f64(LEARNING_RATE));
-                // The database may be closed for an update at the moment.
-                if entry.exit_ip != exit_ip || country.is_some() {
-                    entry.exit_ip = exit_ip;
-                    entry.country = country;
-                }
+                entry.exit_ip = exit_ip;
+                entry.country = country;
             }
             // With no success since, it may not be the proxy that fails.
             if entry.reliability < MIN_RELIABILITY
@@ -481,22 +480,22 @@ impl Pool {
         self.check_sooner.notify_one();
     }
 
-    /// Proxies keep the countries they have while there is no database.
-    pub fn set_geo_db(&self, geo_db: Option<IpDb>) {
+    /// What to look exit IPs up in.
+    pub fn ip_dbs(&self) -> Arc<IpDbs> {
+        Arc::clone(&self.state.lock().ip_dbs)
+    }
+
+    /// Every proxy gets the country the new database has for it.
+    pub fn set_ip_dbs(&self, ip_dbs: IpDbs) {
         let mut state = self.state.lock();
-        state.geo_db = geo_db;
-        if state.geo_db.is_none() {
-            return;
-        }
+        state.ip_dbs = Arc::new(ip_dbs);
         let countries: Vec<_> = state
             .entries
             .iter()
             .map(|(proxy, entry)| (Arc::clone(proxy), state.country_of(entry.exit_ip)))
             .collect();
         for (proxy, country) in countries {
-            if let Some(entry) = state.entries.get_mut(&proxy)
-                && country.is_some()
-            {
+            if let Some(entry) = state.entries.get_mut(&proxy) {
                 entry.country = country;
             }
         }
@@ -525,7 +524,7 @@ mod tests {
 
     use super::{Filter, MAX_CHECK_INTERVAL, MIN_CHECK_INTERVAL, MIN_ROTATION, Pool};
     use crate::{
-        ipdb::{DbType, tests::cache},
+        ipdb::{DbType, IpDbs, tests::cache},
         proxy::{CheckedProxy, Proxy, ProxyType},
         utils::tests::capture_logs,
     };
@@ -835,21 +834,26 @@ mod tests {
     async fn countries_come_from_the_database() {
         let _cache = cache::take().await;
         let path = cache::database_path(DbType::Geo).await;
-        std::fs::write(path, cache::country_database()).unwrap();
+        std::fs::write(&path, cache::country_database()).unwrap();
+        let open = async || IpDbs { asn: None, geo: Some(DbType::Geo.open_mmap().await.unwrap()) };
         let in_germany = Filter { countries: vec!["DE".parse().unwrap()], ..any() };
         let in_france = Filter { countries: vec!["FR".parse().unwrap()], ..any() };
 
         let pool = pool_of(1..=1);
         assert!(!pool.has(&in_germany));
-        pool.set_geo_db(Some(DbType::Geo.open_mmap().await.unwrap()));
+        pool.set_ip_dbs(open().await);
         assert!(pool.has(&in_germany));
         assert!(!pool.has(&in_france));
-
-        // Known also while the database is being replaced.
         #[cfg(feature = "tui")]
         assert_eq!(pool.count_by_country(), [("DE".parse().unwrap(), 1)]);
-        pool.set_geo_db(None);
+
+        // A new database can take the place of the one in use, even on Windows.
+        let new = path.with_extension("new");
+        std::fs::write(&new, cache::city_database()).unwrap();
+        std::fs::rename(new, path).unwrap();
         check_all(&pool, true);
         assert!(pool.has(&in_germany));
+        pool.set_ip_dbs(open().await);
+        assert!(!pool.has(&in_germany));
     }
 }

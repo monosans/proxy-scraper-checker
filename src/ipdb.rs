@@ -6,6 +6,7 @@ use tokio::io::AsyncWriteExt as _;
 #[cfg(feature = "tui")]
 use crate::event::{AppEvent, Event};
 use crate::{
+    config::Config,
     http::retry_broken_body,
     utils::{is_container, pretty_error},
 };
@@ -303,6 +304,39 @@ impl DbType {
                 compact_str::format_compact!("failed to remove file: {}", path.display())
             }),
         }
+    }
+}
+
+/// The databases the config asks for, except those that can't be opened.
+#[derive(Default)]
+pub struct IpDbs {
+    pub asn: Option<IpDb>,
+    pub geo: Option<IpDb>,
+}
+
+impl IpDbs {
+    pub async fn open(config: &Config) -> Self {
+        let open = async |db_type: DbType, enabled| {
+            if !enabled {
+                return None;
+            }
+            match db_type.open_mmap().await {
+                Ok(db) => Some(db),
+                Err(e) => {
+                    tracing::warn!(
+                        "{} data will be missing from the output: {}",
+                        db_type.name(),
+                        pretty_error(&e)
+                    );
+                    None
+                }
+            }
+        };
+        let (asn, geo) = tokio::join!(
+            open(DbType::Asn, config.asn_enabled()),
+            open(DbType::Geo, config.geolocation_enabled()),
+        );
+        Self { asn, geo }
     }
 }
 

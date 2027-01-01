@@ -488,7 +488,7 @@ Open <http://127.0.0.1:8833/docs> to see and try everything in Swagger. The Open
 
 | Address        | What you get                                                       |
 | -------------- | ------------------------------------------------------------------ |
-| `/proxy`       | The next proxy as JSON, with its latency, reliability and country  |
+| `/proxy`       | The next proxy as JSON                                             |
 | `/proxies`     | All working proxies as JSON, the best first                        |
 | `/proxy.txt`   | The next proxy as text, such as `socks5://1.2.3.4:1080`            |
 | `/proxies.txt` | All working proxies as text, one per line                          |
@@ -496,12 +496,15 @@ Open <http://127.0.0.1:8833/docs> to see and try everything in Swagger. The Open
 
 The first four take `country`, `protocol` and `max_latency`, for example `/proxies.txt?country=US,GB&protocol=socks5`.
 
+The JSON has the same fields as [`proxies.json`](#output), network owner and location included.
+
 ### How it stays fresh
 
 - Every proxy is checked again every 30 seconds to 5 minutes, less often the longer it keeps working. The ones that keep failing are dropped.
 - The sources are read again every hour, or sooner when half of the proxies are gone.
 - Most proxies in public lists never work. One that failed three times in a row is only checked about every sixth time from then on, unless it worked within the last day. That saves about two thirds of the checks.
 - The fastest and most reliable half of the proxies takes turns.
+- New ASN and geolocation databases are downloaded along with the sources. Every proxy then gets its network owner and location from them.
 
 ### Open it to other computers
 
@@ -573,12 +576,14 @@ The JSON files hold an array of entries like this one:
 
 ```json
 {
+  "url": "socks5://1.2.3.4:1080",
   "protocol": "socks5",
   "username": null,
   "password": null,
   "host": "1.2.3.4",
   "port": 1080,
   "timeout": 0.42,
+  "reliability": 0.83,
   "exit_ip": "5.6.7.8",
   "asn": {
     "autonomous_system_number": 12345,
@@ -592,7 +597,11 @@ The JSON files hold an array of entries like this one:
 }
 ```
 
-`timeout` is how long the whole request took, in seconds: connection, request and the complete response. That is also what `sort_by_speed` orders by. In server mode, proxies that often fail come after those that rarely do. `exit_ip` is the address the target site actually saw, so comparing it with `host` spots proxies that forward through somewhere else.
+`timeout` is how long the whole request took, in seconds: connection, request and the complete response. That is also what `sort_by_speed` orders by. In server mode, proxies that often fail come after those that rarely do.
+
+`reliability` is how likely the next request is to work, from 0 to 1. Only server mode checks proxies often enough to tell, so after a single run it's `null`.
+
+`exit_ip` is the address the target site actually saw, so comparing it with `host` spots proxies that forward through somewhere else.
 
 `exit_ip`, `asn` and `geolocation` are only filled in when `check_url` returns an IPv4 exit address, so pointing it at an ordinary web page leaves all three `null`. A database that fails to download doesn't stop the run: the copy from an earlier run is used, and without one its field stays `null`. `geolocation` mirrors the GeoLite2 City record (abbreviated above); fields the database has no data for are omitted, and names are English only.
 

@@ -36,6 +36,8 @@ enabled = true
 #
 # A failed download doesn't stop the run. The copy from an earlier run is used, and
 # without one the field stays null in the output.
+#
+# In server mode the API has these fields too, even when the files are off.
 
 # Network owner of the exit IP. Offline database (~9 MB), downloaded on the first run
 # and again only when a newer one is published. Only works if check_url reveals the

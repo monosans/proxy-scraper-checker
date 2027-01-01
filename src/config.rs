@@ -150,7 +150,7 @@ impl Config {
     }
 
     pub const fn asn_enabled(&self) -> bool {
-        self.output.json.enabled && self.exit_ip_enabled() && self.output.json.include_asn
+        self.exit_ip_enabled() && self.output.json.include_asn
     }
 
     pub const fn geolocation_enabled(&self) -> bool {
@@ -363,7 +363,7 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn the_server_finds_out_countries_without_json_output() {
+    async fn the_server_looks_exit_ips_up_without_json_output() {
         let config = test_config(|raw| {
             raw.mode = Mode::Server;
             raw.output.json.enabled = false;
@@ -371,7 +371,7 @@ pub mod tests {
         .await;
         assert!(config.server.is_some());
         assert!(config.geolocation_enabled());
-        assert!(!config.asn_enabled());
+        assert!(config.asn_enabled());
     }
 
     #[tokio::test]

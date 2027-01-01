@@ -24,7 +24,9 @@ use super::{gateway, history::History, pool::Pool};
 use crate::{
     checker::{check_each, resolve_check_url},
     config::{Config, ServerConfig},
-    http, ipdb, output,
+    http,
+    ipdb::IpDbs,
+    output,
     proxy::{CheckedProxy, Proxy, ProxyType},
     scraper::parse_saved,
     utils::{grouped, is_container, plural, pretty_error},
@@ -164,7 +166,7 @@ impl Server {
             return Ok(());
         }
         tracing::info!("Starting with the proxies saved in {}", path.display());
-        self.open_geo_db().await;
+        self.open_ip_dbs().await;
         #[cfg(feature = "tui")]
         {
             let counts = output::count_by_protocol(&proxies);
@@ -176,21 +178,13 @@ impl Server {
         self.check(proxies, token).await
     }
 
-    async fn open_geo_db(&self) {
-        if !self.config.geolocation_enabled() {
-            return;
-        }
-        match ipdb::DbType::Geo.open_mmap().await {
-            Ok(db) => self.pool.set_geo_db(Some(db)),
-            Err(e) => tracing::debug!("no countries: {}", pretty_error(&e)),
-        }
+    async fn open_ip_dbs(&self) {
+        self.pool.set_ip_dbs(IpDbs::open(&self.config).await);
     }
 
     async fn update(self: &Arc<Self>, token: CancellationToken) -> crate::Result<()> {
         #[cfg(feature = "tui")]
         self.enter(Stage::Scraping);
-        // Windows can't replace a database that is open.
-        self.pool.set_geo_db(None);
         let collected = crate::collect(
             Arc::clone(&self.config),
             token.clone(),
@@ -198,7 +192,7 @@ impl Server {
             self.events.clone(),
         )
         .await;
-        self.open_geo_db().await;
+        self.open_ip_dbs().await;
 
         let mut proxies = collected?;
         self.leave_due(&mut proxies);

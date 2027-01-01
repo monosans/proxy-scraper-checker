@@ -442,7 +442,9 @@ By default the program finds working proxies, saves them to files and exits. In 
 
    After the first start, give it a minute to find proxies. Later starts begin with the saved ones, if `output.txt` is on in `config.toml`.
 
-In a terminal, the TUI shows the addresses to connect to, the best proxies, how many requests went through and when the sources are read next. Press `q` to stop the server.
+In a terminal, the TUI shows the addresses to connect to, how many proxies work and from which countries, the best of them, how many requests went through and when the sources are read next. Press `q` to stop the server.
+
+![The TUI in server mode: addresses, working proxies by protocol and country, requests, the best proxies and logs](assets/tui-server.png)
 
 The `[server]` section of `config.toml` has the port, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
 
@@ -548,6 +550,8 @@ The Docker images are attested the same way, and the prebuilt Docker archives pi
 | `↑`, `PageUp`, `k`   | Scroll the logs up                                                    |
 | `↓`, `PageDown`, `j` | Scroll the logs down                                                  |
 | `End`                | Back to the latest log lines                                          |
+
+The server quits by itself once it has stopped and saved its proxies.
 
 ## Output
 

@@ -16,10 +16,16 @@ use super::app::{DbProgress, FASTEST_KEPT, Mode, ProtocolProgress, State};
 use crate::{
     config::{Config, ServerConfig},
     event::{FastProxy, Stage},
+    server::filter::Country,
     utils::{clock, grouped},
 };
 
 const NAME_WIDTH: usize = 6;
+// What the server shows has longer names, unless the screen is too narrow.
+const SERVER_NAME_WIDTH: usize = 14;
+const SERVER_NAME_WIDTH_NARROW: usize = 9;
+// Below this the numbers of an update have no room for anything beside them.
+const SERVER_AMOUNT_MIN_WIDTH: usize = 42;
 const SHARE_WIDTH: usize = 6;
 const GAP: &str = "  ";
 const SLASH: &str = " / ";
@@ -46,7 +52,9 @@ const FASTEST_MIN_ROWS: u16 = 3;
 const FASTEST_TITLE_AND_GAP: u16 = 2;
 // Any further apart and the eye loses the row between address and latency.
 const FASTEST_MAX_WIDTH: usize = 40;
+const COUNTRY_WIDTH: usize = 2;
 const LATENCY_WIDTH: usize = 7;
+const STOP_AND_SAVE_MIN_WIDTH: usize = 60;
 const TITLE: &str = "proxy-scraper-checker";
 // Set aside for the timing as a whole, so the title does not blink as the
 // numbers change width.
@@ -178,12 +186,13 @@ impl Columns {
     // the end of it. If the numbers alone do not fit, the totals go.
     fn fit<'a>(
         width: usize,
+        name_width: usize,
         rows: impl Iterator<Item = &'a Row>,
         headings: &Headings,
         stacked: bool,
     ) -> Self {
         let mut columns = Self {
-            name: NAME_WIDTH,
+            name: name_width,
             count: headings.count.len(),
             amount: headings.amount.len(),
             ..Self::default()
@@ -211,9 +220,8 @@ impl Columns {
         columns.count = alone.max(done.saturating_add(SLASH.len()).saturating_add(columns.total));
 
         let numbers = move |count: usize| {
-            [NAME_WIDTH, count, columns.amount, GAP.len().saturating_mul(2)]
-                .into_iter()
-                .sum::<usize>()
+            let gaps = GAP.len().saturating_mul(if columns.amount == 0 { 1 } else { 2 });
+            [name_width, count, columns.amount, gaps].into_iter().sum::<usize>()
         };
         columns.short = numbers(columns.count) > width;
         if columns.short {
@@ -224,7 +232,7 @@ impl Columns {
 
         if stacked {
             columns.share = any_share && room >= share_width;
-            columns.name = NAME_WIDTH.saturating_add(if columns.share {
+            columns.name = name_width.saturating_add(if columns.share {
                 room.saturating_sub(share_width)
             } else {
                 room
@@ -267,8 +275,10 @@ impl Columns {
         }
         spans.push(gap());
         spans.push(Span::styled(self.count_cell(row), row.count_style));
-        spans.push(gap());
-        spans.push(Span::styled(format!("{:>1$}", row.amount, self.amount), row.amount_style));
+        if self.amount != 0 {
+            spans.push(gap());
+            spans.push(Span::styled(format!("{:>1$}", row.amount, self.amount), row.amount_style));
+        }
         if self.share {
             spans.push(gap());
             spans.push(Span::styled(format!("{:>SHARE_WIDTH$}", row.share), dim()));
@@ -368,6 +378,7 @@ fn database_row(name: &'static str, progress: DbProgress) -> Row {
 }
 
 // A database needs attention only until it is ready, or if it never will be.
+// They are all done with before the checks begin.
 fn database_rows(config: &Config, state: &State) -> Vec<Row> {
     [
         ("ASN", config.asn_enabled(), state.asn_db),
@@ -375,22 +386,14 @@ fn database_rows(config: &Config, state: &State) -> Vec<Row> {
     ]
     .into_iter()
     .filter(move |&(_, enabled, progress)| {
-        enabled && progress.finished_ok.map_or(matches!(state.mode, Mode::Running), |ok| !ok)
+        let downloading = matches!(state.mode, Mode::Running) && state.stage == Stage::Scraping;
+        enabled && progress.finished_ok.map_or(downloading, |ok| !ok)
     })
     .map(|(name, _, progress)| database_row(name, progress))
     .collect()
 }
 
 fn stepper(config: &Config, state: &State) -> Vec<Span<'static>> {
-    if state.stage == Stage::Waiting {
-        return state.server.next_update.map_or_else(Vec::new, |left| {
-            vec![
-                Span::styled("Next update in ", dim()),
-                Span::raw(clock(left.as_secs()).to_string()),
-            ]
-        });
-    }
-
     let mut steps = vec![(Stage::Scraping, "Scrape")];
     if config.checking.check_url.is_some() {
         steps.push((Stage::Checking, "Check"));
@@ -492,14 +495,51 @@ fn outcome(config: &Config, state: &State, width: usize) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let (text, style) = match state.saved {
-        Some(1) => (format!("Saved 1 proxy to {}", config.output.path.display()), Style::new()),
+        Some(1) => (format!("Saved 1 proxy to {}", config.output.path.display()), bold()),
         Some(saved) => (
             format!("Saved {} proxies to {}", grouped(saved), config.output.path.display()),
-            Style::new(),
+            bold(),
         ),
         None => ("Nothing to save, the previous results were kept".to_owned(), warning()),
     };
     wrap(&text, width.max(1)).map(move |line| Line::styled(line.to_owned(), style)).collect()
+}
+
+fn named(name: &str) -> Span<'static> {
+    Span::styled(format!("{name:<0$}", SERVER_NAME_WIDTH.saturating_add(GAP.len())), dim())
+}
+
+fn counted(name: &str, count: usize) -> [Span<'static>; 2] {
+    [Span::styled(format!("{name} "), dim()), Span::raw(grouped(count).to_string())]
+}
+
+// What doesn't fit beside the rest goes below it whole, as half an address is of
+// no use.
+fn flowing(
+    name: &str,
+    entries: impl IntoIterator<Item = Vec<Span<'static>>>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let indent = Span::raw(" ".repeat(named("").width()));
+    let mut lines = Vec::new();
+    let mut line = vec![named(name)];
+    let mut is_first = true;
+    for entry in entries {
+        let space = if is_first { Span::default() } else { gap() };
+        let room = width.saturating_sub(space.width());
+        if fits(&line, &entry, room) {
+            line.push(space);
+        } else {
+            lines.push(Line::from(std::mem::take(&mut line)));
+            if fits(std::slice::from_ref(&indent), &entry, width) {
+                line.push(indent.clone());
+            }
+        }
+        line.extend(entry);
+        is_first = false;
+    }
+    lines.push(line.into());
+    lines
 }
 
 fn working_now(config: &Config, state: &State) -> usize {
@@ -507,61 +547,178 @@ fn working_now(config: &Config, state: &State) -> usize {
     enabled.iter().map(|protocol| *state.server.working.get(protocol)).sum()
 }
 
-// What to connect to, and how that goes.
-fn server_lines(
+fn server_header(config: &Config, state: &State, width: usize) -> Line<'static> {
+    let server = &state.server;
+    let (status, style) = if !matches!(state.mode, Mode::Running) {
+        ("Stopping", bold())
+    } else if server.offline {
+        ("Offline", warning())
+    } else if working_now(config, state) != 0 {
+        ("Ready", bold())
+    } else if server.next_update.is_none() {
+        ("Starting", bold())
+    } else {
+        ("No proxies", warning())
+    };
+
+    let mut left = vec![Span::styled(TITLE, bold()), gap(), gap(), Span::styled(status, style)];
+    let right =
+        [gap(), Span::styled("up ", dim()), Span::raw(clock(state.elapsed_seconds()).to_string())];
+    if !fits(&left, &right, width) {
+        left.drain(..3);
+    }
+    let used = line_width(&left).saturating_add(line_width(&right));
+    left.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    left.extend(right);
+    left.into()
+}
+
+fn proxies_line(config: &Config, state: &State, width: usize) -> Vec<Line<'static>> {
+    let enabled = config.scraping.enabled_protocols;
+    let total = working_now(config, state);
+
+    let what = if state.server.offline {
+        Span::styled("none answer, are you offline?", warning())
+    } else if total != 0 {
+        Span::styled(format!("{} working", grouped(total)), working())
+    } else if state.server.next_update.is_none() {
+        Span::styled("none yet", dim())
+    } else {
+        Span::styled("none work right now", warning())
+    };
+    let mut entries = vec![vec![what]];
+    if total != 0 && !state.server.offline && enabled.iter().count() > 1 {
+        entries.extend(enabled.iter().map(|protocol| {
+            let count = *state.server.working.get(protocol);
+            counted(protocol.as_str_uppercase(), count).into()
+        }));
+    }
+    flowing("Proxies", entries, width)
+}
+
+// As many as fit on the line, the most common ones first.
+fn countries_line(countries: &[(Country, usize)], width: usize) -> Option<Line<'static>> {
+    let mut line = vec![named("Countries")];
+    let mut shown = 0_usize;
+    let more = |left: usize| Span::styled(format!("{GAP}+{left} more"), dim());
+    for (country, count) in countries {
+        let mut entry = Vec::from(counted(&country.to_compact_string(), *count));
+        if shown != 0 {
+            entry.insert(0, gap());
+        }
+        let left = countries.len().saturating_sub(shown).saturating_sub(1);
+        let room = if left == 0 { 0 } else { more(left).width() };
+        if !fits(&line, &entry, width.saturating_sub(room)) {
+            break;
+        }
+        line.extend(entry);
+        shown = shown.saturating_add(1);
+    }
+    if shown == 0 {
+        return None;
+    }
+    if shown < countries.len() {
+        line.push(more(countries.len().saturating_sub(shown)));
+    }
+    Some(line.into())
+}
+
+// One bar for all protocols: the server works on, whatever an update is at.
+fn update_row(config: &Config, state: &State, width: usize) -> Row {
+    let all = total_progress(config, state);
+    let checking = state.stage == Stage::Checking;
+    let mut row = protocol_row(if checking { "Checking" } else { "Scraping" }, all, checking);
+    row.share = CompactString::default();
+    row.amount_style = Style::new();
+    if !checking {
+        row.total.push_str(" sources");
+        row.aligned = false;
+    }
+    row.amount = if width < SERVER_AMOUNT_MIN_WIDTH {
+        CompactString::default()
+    } else if checking {
+        let left = state.seconds_left(config);
+        // As wide with no time left to show, so that the bar stays put.
+        let left = left.map_or_default(|left| format_compact!("~{} left", clock(left)));
+        format_compact!("{left:>11}")
+    } else {
+        format_compact!("{} found", row.amount)
+    };
+    row
+}
+
+// What to connect to, how that goes, and what it is busy with.
+fn server_overview(
     config: &Config,
     server: &ServerConfig,
     state: &State,
     width: usize,
+    roomy: bool,
+    stacked: bool,
 ) -> Vec<Line<'static>> {
-    let named = |name: &str, value: String| {
-        vec![Span::styled(format!("{name:<16}"), dim()), Span::raw(value)]
-    };
+    let mut lines = vec![server_header(config, state, width)];
+    if roomy {
+        lines.push(Line::default());
+    }
+
     let address = server.address();
-    let mut lines = Vec::new();
-    for (name, value) in
-        [("Rotating proxy", address.to_string()), ("API", format!("http://{address}"))]
+    let mut proxy = flowing("Rotating proxy", [vec![Span::raw(address.to_string())]], width);
+    let how =
+        if server.password.is_empty() { "HTTP or SOCKS5" } else { "HTTP or SOCKS5, username any" };
+    let how = [gap(), Span::styled(how, dim())];
+    if let Some(line) = proxy.last_mut()
+        && fits(&line.spans, &how, width)
     {
-        let mut line = named(name, value);
-        // Half an address is of no use.
-        if line_width(&line) > width
-            && let Some(value) = line.pop()
-        {
-            lines.push(line.into());
-            line = vec![value];
-        }
-        lines.push(line.into());
+        line.spans.extend(how);
     }
-    lines.push(
-        vec![
-            Span::styled(format!("{:<16}", "Proxies"), dim()),
-            Span::styled(format!("{} working", grouped(working_now(config, state))), working()),
-        ]
-        .into(),
-    );
-    let mut requests = named("Requests", grouped(state.server.requests).to_string());
+    lines.extend(proxy);
+    lines.extend(flowing("API", [vec![Span::raw(format!("http://{address}/docs"))]], width));
+
+    lines.extend(proxies_line(config, state, width));
+    lines.extend(countries_line(&state.server.countries, width));
+    let mut requests = vec![vec![Span::raw(grouped(state.server.requests).to_string())]];
     if state.server.failed != 0 {
-        let failed =
-            [gap(), Span::styled(format!("{} failed", grouped(state.server.failed)), warning())];
-        if !fits(&requests, &failed, width) {
-            lines.push(std::mem::take(&mut requests).into());
-        }
-        requests.extend(failed);
+        let failed = format!("{} failed", grouped(state.server.failed));
+        requests.push(vec![Span::styled(failed, warning())]);
     }
-    lines.push(requests.into());
-    if state.server.offline {
-        lines.push(Line::styled("Every proxy fails, are you offline?", warning()));
+    lines.extend(flowing("Requests", requests, width));
+
+    // Being stopped, it only saves what it has.
+    if !matches!(state.mode, Mode::Running) {
+        return lines;
     }
+    let mut rows = database_rows(config, state);
+    if state.stage == Stage::Waiting {
+        let left = state.server.next_update.unwrap_or_default();
+        let left =
+            if left.is_zero() { "now".to_owned() } else { format!("in {}", clock(left.as_secs())) };
+        lines.extend(flowing("Next update", [vec![Span::raw(left)]], width));
+    } else {
+        rows.insert(0, update_row(config, state, width));
+    }
+    let name_width = if stacked { SERVER_NAME_WIDTH_NARROW } else { SERVER_NAME_WIDTH };
+    let headings = Headings { count: "", amount: "", amount_style: Style::new() };
+    let columns = Columns::fit(width, name_width, rows.iter(), &headings, stacked);
+    lines.extend(columns.lines(&rows));
     lines
 }
 
-fn overview(
+fn total_progress(config: &Config, state: &State) -> ProtocolProgress {
+    config
+        .scraping
+        .enabled_protocols
+        .iter()
+        .map(|protocol| *state.protocols.get(protocol))
+        .fold(ProtocolProgress::default(), ProtocolProgress::plus)
+}
+
+fn run_overview(
     config: &Config,
     state: &State,
     width: usize,
     roomy: bool,
     stacked: bool,
-) -> Text<'static> {
+) -> Vec<Line<'static>> {
     let checked = config.checking.check_url.is_some() && state.stage >= Stage::Checking;
     let headings = if checked {
         Headings { count: "Checked", amount: "Working", amount_style: working() }
@@ -569,42 +726,25 @@ fn overview(
         Headings { count: "Sources", amount: "Found", amount_style: dim() }
     };
 
-    let enabled = config.scraping.enabled_protocols;
-    let progress = |protocol| *state.protocols.get(protocol);
-    let row = |name, progress, working_now| {
-        let mut row = protocol_row(name, progress, checked);
-        // The bar shows this update, and the server has other proxies as well.
-        if config.server.is_some() && checked {
-            row.amount = grouped(working_now);
-            row.share = CompactString::default();
-        }
-        row
-    };
-    let mut protocols: Vec<_> = enabled
+    let mut protocols: Vec<_> = config
+        .scraping
+        .enabled_protocols
         .iter()
         .map(|protocol| {
-            let working_now = *state.server.working.get(protocol);
-            row(protocol.as_str_uppercase(), progress(protocol), working_now)
+            protocol_row(protocol.as_str_uppercase(), *state.protocols.get(protocol), checked)
         })
         .collect();
     if protocols.len() > 1 {
-        let all =
-            enabled.iter().map(progress).fold(ProtocolProgress::default(), ProtocolProgress::plus);
-        protocols.push(row("All", all, working_now(config, state)));
+        protocols.push(protocol_row("All", total_progress(config, state), checked));
     }
     let databases = database_rows(config, state);
-    let columns = Columns::fit(width, protocols.iter().chain(&databases), &headings, stacked);
+    let columns =
+        Columns::fit(width, NAME_WIDTH, protocols.iter().chain(&databases), &headings, stacked);
 
     // The result comes first: if the screen is too short, the table is what
     // gets cut.
     let mut lines = header(config, state, width, stacked);
     lines.extend(outcome(config, state, width));
-    if let Some(server) = &config.server {
-        if roomy {
-            lines.push(Line::default());
-        }
-        lines.extend(server_lines(config, server, state, width));
-    }
     if roomy {
         lines.push(Line::default());
         lines.push(columns.heading(&headings));
@@ -617,6 +757,20 @@ fn overview(
         }
         lines.extend(columns.lines(&databases));
     }
+    lines
+}
+
+fn overview(
+    config: &Config,
+    state: &State,
+    width: usize,
+    roomy: bool,
+    stacked: bool,
+) -> Text<'static> {
+    let mut lines = config.server.as_ref().map_or_else(
+        || run_overview(config, state, width, roomy, stacked),
+        |server| server_overview(config, server, state, width, roomy, stacked),
+    );
     if roomy {
         lines.push(Line::default());
     }
@@ -646,18 +800,30 @@ fn elided(text: &str, width: usize) -> CompactString {
 fn fastest(title: &'static str, proxies: &[FastProxy], width: usize) -> Text<'static> {
     let proxies = proxies.iter();
     let longest = proxies.clone().map(|proxy| proxy.address.len()).max().unwrap_or(0);
-    let room = width.min(FASTEST_MAX_WIDTH).saturating_sub(GAP.len()).saturating_sub(LATENCY_WIDTH);
+    let room_within =
+        |max: usize| width.min(max).saturating_sub(GAP.len()).saturating_sub(LATENCY_WIDTH);
+    let room = room_within(FASTEST_MAX_WIDTH);
     let name_width = NAME_WIDTH.saturating_add(GAP.len());
+    let country_width = COUNTRY_WIDTH.saturating_add(GAP.len());
     let named = room >= name_width.saturating_add(longest);
     let room = if named { room.saturating_sub(name_width) } else { room };
+    // Goes before the protocol does, and takes nothing from the address.
+    let located = named
+        && proxies.clone().any(|proxy| proxy.country.is_some())
+        && room_within(usize::MAX) >= [name_width, room, country_width].into_iter().sum::<usize>();
 
     let mut lines = vec![Line::styled(title, dim())];
     for proxy in proxies {
-        let mut spans = Vec::with_capacity(4);
+        let mut spans = Vec::with_capacity(6);
         if named {
             spans.push(Span::raw(format!("{:<name_width$}", proxy.protocol.as_str_uppercase())));
         }
         spans.push(Span::raw(format!("{:<room$}", elided(&proxy.address, room))));
+        if located {
+            let country = proxy.country.map(|country| country.to_compact_string());
+            spans.push(gap());
+            spans.push(Span::raw(format!("{:<COUNTRY_WIDTH$}", country.unwrap_or_default())));
+        }
         spans.push(gap());
         spans.push(Span::raw(format!("{:>LATENCY_WIDTH$}", latency(proxy.latency))));
         lines.push(Line::from(spans));
@@ -676,14 +842,21 @@ fn footer(config: &Config, state: &State, width: usize) -> (Line<'static>, Optio
     }
 
     let mut keys: Vec<(&str, &str)> = Vec::with_capacity(4);
-    if matches!(state.mode, Mode::Running) {
-        keys.push(("q", "stop"));
-        keys.push(("ctrl-c", "quit"));
-    } else {
+    if !matches!(state.mode, Mode::Running) {
         keys.push(("q", "quit"));
+    } else if config.server.is_some() {
+        // It quits by itself once it has stopped.
+        keys.push(("q", "stop"));
+    } else {
+        let wide = width >= STOP_AND_SAVE_MIN_WIDTH;
+        keys.push(("q", if wide { "stop and save" } else { "stop" }));
+        keys.push(("ctrl-c", "quit"));
     }
     keys.push(("\u{2191}\u{2193}", "scroll logs"));
-    keys.push(("end", "latest"));
+    // New lines don't show until then.
+    if state.scrolled {
+        keys.push(("end", "latest logs"));
+    }
 
     let mut spans = Vec::with_capacity(keys.len().saturating_mul(4));
     for (key, action) in keys {
@@ -1054,6 +1227,7 @@ mod tests {
             protocol: ProxyType::Socks5,
             address: address.into(),
             latency: Duration::from_millis(millis),
+            country: None,
         }
     }
 
@@ -1158,8 +1332,8 @@ mod tests {
     #[tokio::test]
     async fn the_keys_use_the_whole_footer() {
         let config = test_config(|_| {}).await;
-        let screen = render(&config, &State::default(), 49, 30);
-        assert!(screen.contains("end latest"), "{screen}");
+        let screen = render(&config, &State { scrolled: true, ..State::default() }, 54, 30);
+        assert!(screen.contains("end latest logs"), "{screen}");
     }
 
     #[tokio::test]
@@ -1189,7 +1363,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_that_does_not_fit_is_left_out_whole() {
         let config = test_config(|_| {}).await;
-        let screen = render(&config, &State::default(), 40, 30);
+        let screen = render(&config, &State { scrolled: true, ..State::default() }, 53, 30);
         assert!(screen.contains("scroll logs"), "{screen}");
         assert!(!screen.contains("end"), "{screen}");
     }
@@ -1408,10 +1582,21 @@ mod tests {
         done.input_lost = true;
         done.fastest = vec![fast("103.152.112.162:1080", 312)];
 
-        for state in [&State::default(), &checking_state(), &stopping, &done] {
+        let server = server_config().await;
+        let updating = State { stage: Stage::Checking, ..serving_state() };
+
+        for (config, state) in [
+            (&config, &State::default()),
+            (&config, &checking_state()),
+            (&config, &stopping),
+            (&config, &done),
+            (&server, &State::default()),
+            (&server, &serving_state()),
+            (&server, &updating),
+        ] {
             for width in (1..140).step_by(3) {
                 for height in 1..40 {
-                    render(&config, state, width, height);
+                    render(config, state, width, height);
                 }
             }
         }
@@ -1428,13 +1613,14 @@ mod tests {
             failed: 6,
             next_update: Some(Duration::from_secs(2_590)),
             best: vec![
-                FastProxy {
-                    protocol: ProxyType::Socks5,
-                    address: "1.2.3.4:1080".into(),
-                    latency: Duration::from_millis(230),
-                };
-                3
+                FastProxy { country: "DE".parse().ok(), ..fast("1.2.3.4:1080", 230) },
+                fast("5.6.7.8:1080", 310),
             ],
+            countries: ["US", "DE", "FR"]
+                .iter()
+                .zip([201, 101, 40])
+                .map(|(country, count)| (country.parse().unwrap(), count))
+                .collect(),
             ..ServerStatus::default()
         };
         *state.server.working.get_mut(ProxyType::Http) = 301;
@@ -1449,9 +1635,10 @@ mod tests {
         for (width, height) in [(120, 30), (40, 40), (80, 14)] {
             let screen = render(&config, &state, width, height);
             for shown in [
-                "Next update in 43:10",
+                "Ready",
+                "in 43:10",
                 "127.0.0.1:8833",
-                "http://127.0.0.1:8833",
+                "http://127.0.0.1:8833/docs",
                 "342 working",
                 "12,345  6 failed",
             ] {
@@ -1476,9 +1663,16 @@ mod tests {
         let config = server_config().await;
         let state = State { stage: Stage::Checking, ..serving_state() };
         let screen = render(&config, &state, 120, 30);
-        assert!(screen.contains("Scrape \u{2500} Check \u{2500} Save"), "{screen}");
-        assert!(screen.contains("12,480 / 40,213"), "{screen}");
-        assert!(!screen.contains('%'), "{screen}");
+        assert!(screen.contains("Checking"), "{screen}");
+        assert!(screen.contains("12,480 / 40,213   ~0:45 left"), "{screen}");
+        assert!(!screen.contains("Save"), "{screen}");
+        assert!(!screen.contains("Next update"), "{screen}");
+        drop(screen);
+
+        let state = State { stage: Stage::Scraping, ..serving_state() };
+        let screen = render(&config, &state, 120, 30);
+        assert!(screen.contains("Scraping"), "{screen}");
+        assert!(screen.contains("21 / 21 sources  40,213 found"), "{screen}");
     }
 
     #[tokio::test]
@@ -1493,5 +1687,77 @@ mod tests {
         };
         assert_eq!(passed(0), 0);
         assert_ne!(passed(312), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_with_nothing_to_give_out_says_why() {
+        let config = server_config().await;
+        let mut state = State::default();
+        let screen = render(&config, &state, 100, 30);
+        assert!(screen.contains("Starting"), "{screen}");
+        assert!(screen.contains("none yet"), "{screen}");
+        drop(screen);
+
+        state.stage = Stage::Waiting;
+        state.server.next_update = Some(Duration::ZERO);
+        let screen = render(&config, &state, 100, 30);
+        assert!(screen.contains("No proxies"), "{screen}");
+        assert!(screen.contains("none work right now"), "{screen}");
+        assert!(screen.contains("Next update     now"), "{screen}");
+        drop(screen);
+
+        state.mode = Mode::Stopping;
+        let screen = render(&config, &state, 100, 30);
+        assert!(screen.contains("Stopping"), "{screen}");
+        assert!(!screen.contains("Next update"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn the_countries_that_do_not_fit_are_counted() {
+        let config = server_config().await;
+        let state = serving_state();
+        for (width, shown) in
+            [(100, "US 201  DE 101  FR 40 "), (36, "US 201  +2 more "), (80, "FR 40 ")]
+        {
+            let screen = render(&config, &state, width, 30);
+            assert!(screen.contains(shown), "{screen}");
+        }
+        assert!(!render(&config, &state, 28, 30).contains("Countries"));
+    }
+
+    #[tokio::test]
+    async fn the_best_proxies_show_their_country_if_it_fits() {
+        let config = server_config().await;
+        let state = serving_state();
+        let screen = render(&config, &state, 100, 30);
+        assert!(screen.contains("  DE   230 ms"), "{screen}");
+        drop(screen);
+
+        let screen = render(&config, &state, 42, 30);
+        assert!(screen.contains("SOCKS5  1.2.3.4:1080"), "{screen}");
+        assert!(!screen.contains("  DE   230 ms"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn a_server_with_a_password_says_which_username_to_use() {
+        let mut config = server_config().await;
+        let screen = render(&config, &State::default(), 100, 30);
+        assert!(screen.contains("HTTP or SOCKS5"), "{screen}");
+        assert!(!screen.contains("username"), "{screen}");
+        drop(screen);
+
+        config.server.as_mut().unwrap().password = "secret".into();
+        let screen = render(&config, &State::default(), 100, 30);
+        assert!(screen.contains("username any"), "{screen}");
+        assert!(!screen.contains("secret"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn the_way_back_to_the_latest_logs_shows_once_it_is_needed() {
+        let config = test_config(|_| {}).await;
+        let mut state = State::default();
+        assert!(!render(&config, &state, 100, 30).contains("end latest"));
+        state.scrolled = true;
+        assert!(render(&config, &state, 100, 30).contains("end latest logs"));
     }
 }

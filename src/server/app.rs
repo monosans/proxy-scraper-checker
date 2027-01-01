@@ -97,13 +97,12 @@ impl Server {
         self: &Arc<Self>,
         mut proxies: Vec<Proxy>,
         token: CancellationToken,
-        #[cfg(feature = "tui")] events: tokio::sync::mpsc::UnboundedSender<Event>,
     ) -> crate::Result<()> {
         proxies.retain(|proxy| {
             let is_new = !self.pool.contains(proxy);
             #[cfg(feature = "tui")]
             if !is_new {
-                drop(events.send(Event::App(AppEvent::ProxyKept(proxy.protocol))));
+                drop(self.events.send(Event::App(AppEvent::ProxyKept(proxy.protocol))));
             }
             is_new
         });
@@ -125,7 +124,7 @@ impl Server {
             },
             token,
             #[cfg(feature = "tui")]
-            events,
+            self.events.clone(),
         )
         .await
     }
@@ -163,14 +162,15 @@ impl Server {
         }
         tracing::info!("Starting with the proxies saved in {}", path.display());
         self.open_geo_db().await;
-        self.check(
-            proxies,
-            token,
-            // These checks aren't part of an update, which is what is shown.
-            #[cfg(feature = "tui")]
-            tokio::sync::mpsc::unbounded_channel().0,
-        )
-        .await
+        #[cfg(feature = "tui")]
+        {
+            let counts = output::count_by_protocol(&proxies);
+            for protocol in self.config.scraping.enabled_protocols.iter() {
+                let total = AppEvent::TotalProxies(protocol, *counts.get(protocol));
+                drop(self.events.send(Event::App(total)));
+            }
+        }
+        self.check(proxies, token).await
     }
 
     async fn open_geo_db(&self) {
@@ -197,15 +197,7 @@ impl Server {
         .await;
         self.open_geo_db().await;
 
-        self.check(
-            collected?,
-            token,
-            #[cfg(feature = "tui")]
-            self.events.clone(),
-        )
-        .await?;
-        #[cfg(feature = "tui")]
-        self.enter(Stage::Saving);
+        self.check(collected?, token).await?;
         self.save().await
     }
 
@@ -225,12 +217,14 @@ impl Server {
                 protocol: pooled.proxy.protocol,
                 address: format_compact!("{}:{}", pooled.proxy.host, pooled.proxy.port),
                 latency: pooled.latency,
+                country: pooled.country,
             })
             .collect();
         let offline = self.pool.is_offline();
         let last_update = *self.last_update.lock();
         ServerStatus {
             working: self.pool.count_by_protocol(),
+            countries: self.pool.count_by_country(),
             offline,
             best,
             requests: self.requests.load(std::sync::atomic::Ordering::Relaxed),
@@ -243,7 +237,7 @@ impl Server {
     // Ends when nobody watches, which without the TUI is at once.
     #[cfg(feature = "tui")]
     async fn show_status(self: Arc<Self>) {
-        while self.events.send(Event::App(AppEvent::Server(self.status()))).is_ok() {
+        while self.events.send(Event::App(AppEvent::Server(Box::new(self.status())))).is_ok() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -420,6 +414,8 @@ pub mod tests {
         Filter, LastUpdate, MAX_UPDATE_INTERVAL, MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, Pool,
         Server, gateway, listen,
     };
+    #[cfg(feature = "tui")]
+    use crate::event::{AppEvent, Event};
     use crate::{
         config::tests::{temp_directory, test_config},
         http::{
@@ -568,15 +564,7 @@ pub mod tests {
         let server = empty_server(|raw| raw.checking.check_url = Some(check_url.clone())).await;
         let (proxy, asked_for) = socks4_proxy().await;
 
-        server
-            .check(
-                vec![proxy],
-                CancellationToken::new(),
-                #[cfg(feature = "tui")]
-                tokio::sync::mpsc::unbounded_channel().0,
-            )
-            .await
-            .unwrap();
+        server.check(vec![proxy], CancellationToken::new()).await.unwrap();
         let found = server.pool.list(&Filter::default()).pop().unwrap();
 
         // The checks that keep it in the pool do the same.
@@ -653,6 +641,35 @@ pub mod tests {
         second.restore(CancellationToken::new()).await.unwrap();
         assert!(second.pool.contains(&http_proxy(proxy)));
         assert!(second.is_starting());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn checking_the_saved_proxies_shows_its_progress() {
+        if is_container().await {
+            return;
+        }
+        let directory = temp_directory("server-restore-progress");
+        let (proxy, _) = serve(vec![EXIT_IP_REPLY]).await;
+        std::fs::create_dir_all(directory.join("proxies")).unwrap();
+        std::fs::write(directory.join("proxies").join("all.txt"), format!("http://{proxy}"))
+            .unwrap();
+        let mut server = updating_server(directory.clone(), String::new()).await;
+        let (events, mut shown) = tokio::sync::mpsc::unbounded_channel();
+        Arc::get_mut(&mut server).unwrap().events = events;
+
+        server.restore(CancellationToken::new()).await.unwrap();
+
+        let (mut total, mut working) = (0, 0_u8);
+        while let Ok(event) = shown.try_recv() {
+            match event {
+                Event::App(AppEvent::TotalProxies(ProxyType::Http, amount)) => total = amount,
+                Event::App(AppEvent::ProxyWorking(_)) => working = working.saturating_add(1),
+                Event::App(_) | Event::Tick | Event::Crossterm(_) => {}
+            }
+        }
+        assert_eq!((total, working), (1, 1));
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

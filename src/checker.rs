@@ -197,6 +197,7 @@ where
                                 protocol: proxy.protocol,
                                 address: format_compact!("{}:{}", proxy.host, proxy.port),
                                 latency,
+                                country: None,
                             }))));
                             found(CheckedProxy { proxy, latency, exit_ip }).await;
                         }
@@ -413,6 +414,7 @@ mod tests {
                         protocol,
                         address,
                         latency,
+                        ..
                     })) = event
                     {
                         Some((*protocol, address.as_str(), *latency))

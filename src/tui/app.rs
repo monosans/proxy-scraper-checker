@@ -94,6 +94,7 @@ pub struct State {
     pub stage: Stage,
     pub stopped: bool,
     pub input_lost: bool,
+    pub scrolled: bool,
     pub saved: Option<usize>,
     pub ticks: u64,
     pub checking_since: u64,
@@ -301,6 +302,7 @@ fn handle_key(
             true
         }
         KeyCode::Up | KeyCode::PageUp | KeyCode::Char('k') => {
+            state.scrolled = true;
             logger_state.transition(TuiWidgetEvent::PrevPageKey);
             true
         }
@@ -309,6 +311,7 @@ fn handle_key(
             true
         }
         KeyCode::End => {
+            state.scrolled = false;
             logger_state.transition(TuiWidgetEvent::EscapeKey);
             true
         }
@@ -372,7 +375,7 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
             state.count_working(proxy.protocol);
             state.rank(proxy);
         }
-        AppEvent::Server(status) => state.server = status,
+        AppEvent::Server(status) => state.server = *status,
         AppEvent::Saved(amount) => {
             state.saved = Some(amount);
         }
@@ -450,6 +453,7 @@ mod tests {
                 protocol: ProxyType::Http,
                 address: "1.1.1.1:80".into(),
                 latency: Duration::from_millis(millis),
+                country: None,
             }))
         };
 
@@ -649,6 +653,7 @@ mod tests {
                     protocol: ProxyType::Http,
                     address: "1.1.1.1:80".into(),
                     latency: Duration::from_millis(millis),
+                    country: None,
                 })),
             );
         }

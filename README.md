@@ -446,7 +446,7 @@ In a terminal, the TUI shows the addresses to connect to, how many proxies work 
 
 ![The TUI in server mode: addresses, working proxies by protocol and country, requests, the best proxies and logs](assets/tui-server.png)
 
-The `[server]` section of `config.toml` has the port, the password and the countries to use. The files in `out` are still written, after each time it goes through the sources and when you stop it.
+The `[server]` section of `config.toml` has the port, the password and the countries to use. The [files in `out`](#output) are brought up to date every 10 minutes and when you stop it. They have every proxy that worked within the last hour.
 
 ### Rotating proxy
 
@@ -500,6 +500,7 @@ The first four take `country`, `protocol` and `max_latency`, for example `/proxi
 
 - Every proxy is checked again every 30 seconds to 5 minutes, less often the longer it keeps working. The ones that keep failing are dropped.
 - The sources are read again every hour, or sooner when half of the proxies are gone.
+- Most proxies in public lists never work. One that failed three times in a row is only checked about every sixth time from then on, unless it worked within the last day. That saves about two thirds of the checks.
 - The fastest and most reliable half of the proxies takes turns.
 
 ### Open it to other computers
@@ -591,11 +592,13 @@ The JSON files hold an array of entries like this one:
 }
 ```
 
-`timeout` is how long the whole request took, in seconds: connection, request and the complete response. That is also what `sort_by_speed` orders by. `exit_ip` is the address the target site actually saw, so comparing it with `host` spots proxies that forward through somewhere else.
+`timeout` is how long the whole request took, in seconds: connection, request and the complete response. That is also what `sort_by_speed` orders by. In server mode, proxies that often fail come after those that rarely do. `exit_ip` is the address the target site actually saw, so comparing it with `host` spots proxies that forward through somewhere else.
 
 `exit_ip`, `asn` and `geolocation` are only filled in when `check_url` returns an IPv4 exit address, so pointing it at an ordinary web page leaves all three `null`. A database that fails to download doesn't stop the run: the copy from an earlier run is used, and without one its field stays `null`. `geolocation` mirrors the GeoLite2 City record (abbreviated above); fields the database has no data for are omitted, and names are English only.
 
 Stopping a run early writes out the working proxies found so far, whether from the [keys](#keys) above or with `Ctrl-C` or `SIGTERM` when there is no TUI. A run that ends with no proxies to write leaves the previous run's files as they were.
+
+`proxies_pretty.json` is replaced last. To do something with every new list, such as publishing it, wait for that file to change: the others are up to date by then.
 
 With `sort_by_speed = false` the text files list the same proxies in the same order on every run, so committing them to a repository shows a diff only when the list changed.
 

@@ -49,6 +49,10 @@ struct Entry {
     exit_ip: Option<Ipv4Addr>,
     country: Option<Country>,
     reliability: f64,
+    last_worked: Instant,
+    // It failed too often to be given out or checked any more, and is only kept
+    // for having worked recently.
+    dropped: bool,
     // How many successes there had been, with any proxy, when this one started
     // to fail.
     failing_since: Option<u64>,
@@ -60,22 +64,27 @@ struct Entry {
     next_check: Instant,
 }
 
+// The time a client can expect to spend until the proxy works.
+const fn cost(latency: Duration, reliability: f64) -> f64 {
+    let tries_wasted = 1.0_f64.algebraic_sub(reliability).algebraic_div(reliability);
+    tries_wasted.mul_add(FAILURE_COST_SECONDS, latency.as_secs_f64())
+}
+
 impl Entry {
-    // The time a client can expect to spend until this proxy works.
     const fn cost(&self) -> f64 {
-        if self.doubted {
-            return f64::INFINITY;
-        }
-        let tries_wasted = 1.0_f64.algebraic_sub(self.reliability).algebraic_div(self.reliability);
-        tries_wasted.mul_add(FAILURE_COST_SECONDS, self.latency.as_secs_f64())
+        if self.doubted { f64::INFINITY } else { cost(self.latency, self.reliability) }
     }
 
     fn learn(&mut self, worked: bool, successes: u64) {
         let target = if worked { 1.0_f64 } else { 0.0_f64 };
         self.reliability += target.algebraic_sub(self.reliability).algebraic_mul(LEARNING_RATE);
         self.doubted = false;
-        self.failing_since =
-            if worked { None } else { Some(self.failing_since.unwrap_or(successes)) };
+        self.failing_since = if worked {
+            self.last_worked = Instant::now();
+            None
+        } else {
+            Some(self.failing_since.unwrap_or(successes))
+        };
     }
 
     fn check_after(&mut self, delay: Duration, now: Instant) {
@@ -111,6 +120,14 @@ impl Default for State {
 }
 
 impl State {
+    fn active(&self) -> impl Iterator<Item = (&Arc<Proxy>, &Entry)> {
+        self.entries.iter().filter(|(_, entry)| !entry.dropped)
+    }
+
+    fn get_mut(&mut self, proxy: &Proxy) -> Option<&mut Entry> {
+        self.entries.get_mut(proxy).filter(|entry| !entry.dropped)
+    }
+
     fn went_offline(&mut self) {
         if !self.offline {
             self.offline = true;
@@ -172,6 +189,13 @@ impl ProxyRecord for PooledProxy {
     fn exit_ip(&self) -> Option<Ipv4Addr> {
         self.exit_ip
     }
+
+    fn expected_time(&self) -> Option<Duration> {
+        Some(
+            Duration::try_from_secs_f64(cost(self.latency, self.reliability))
+                .unwrap_or(Duration::MAX),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -182,11 +206,11 @@ pub struct Pool {
 
 impl Pool {
     pub fn len(&self) -> usize {
-        self.state.lock().entries.len()
+        self.state.lock().active().count()
     }
 
     pub fn contains(&self, proxy: &Proxy) -> bool {
-        self.state.lock().entries.contains_key(proxy)
+        self.state.lock().get_mut(proxy).is_some()
     }
 
     pub fn is_offline(&self) -> bool {
@@ -195,7 +219,7 @@ impl Pool {
 
     pub fn count_by_protocol(&self) -> PerProxyType<usize> {
         let mut counts = PerProxyType::<usize>::default();
-        for proxy in self.state.lock().entries.keys() {
+        for (proxy, _) in self.state.lock().active() {
             let count = counts.get_mut(proxy.protocol);
             *count = count.saturating_add(1);
         }
@@ -206,7 +230,7 @@ impl Pool {
     #[cfg(feature = "tui")]
     pub fn count_by_country(&self) -> Vec<(Country, usize)> {
         let mut counts = std::collections::BTreeMap::<Country, usize>::new();
-        for country in self.state.lock().entries.values().filter_map(|entry| entry.country) {
+        for country in self.state.lock().active().filter_map(|(_, entry)| entry.country) {
             let count = counts.entry(country).or_default();
             *count = count.saturating_add(1);
         }
@@ -225,6 +249,8 @@ impl Pool {
             exit_ip,
             country: state.country_of(exit_ip),
             reliability: NEW_PROXY_RELIABILITY,
+            last_worked: now,
+            dropped: false,
             failing_since: None,
             doubted: false,
             last_turn: 0,
@@ -232,7 +258,9 @@ impl Pool {
             next_check: now,
         };
         entry.check_after(MIN_CHECK_INTERVAL, now);
-        state.entries.entry(Arc::new(proxy)).or_insert(entry);
+        if state.get_mut(&proxy).is_none() {
+            state.entries.insert(Arc::new(proxy), entry);
+        }
         state.went_online();
         drop(state);
         self.check_sooner.notify_one();
@@ -241,7 +269,7 @@ impl Pool {
     /// Everything that matches, the best first.
     pub fn list(&self, filter: &Filter) -> Vec<PooledProxy> {
         let state = self.state.lock();
-        let mut matching: Vec<_> = matching(&state.entries, filter).collect();
+        let mut matching: Vec<_> = matching(&state, filter).collect();
         matching.sort_unstable_by(|(_, a), (_, b)| compare_cost(a, b));
         let list =
             matching.into_iter().map(|(proxy, entry)| PooledProxy::new(proxy, entry)).collect();
@@ -249,8 +277,25 @@ impl Pool {
         list
     }
 
+    /// Every proxy that worked within this time, the dropped ones included.
+    /// Forgets those dropped before.
+    pub fn take_recent(&self, within: Duration) -> Vec<PooledProxy> {
+        let now = Instant::now();
+        let is_recent = |entry: &Entry| now.duration_since(entry.last_worked) <= within;
+        let mut state = self.state.lock();
+        state.entries.retain(|_, entry| !entry.dropped || is_recent(entry));
+        let recent = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| is_recent(entry))
+            .map(|(proxy, entry)| PooledProxy::new(proxy, entry))
+            .collect();
+        drop(state);
+        recent
+    }
+
     pub fn has(&self, filter: &Filter) -> bool {
-        matching(&self.state.lock().entries, filter).next().is_some()
+        matching(&self.state.lock(), filter).next().is_some()
     }
 
     /// This very proxy, if it's still here and matches.
@@ -259,6 +304,7 @@ impl Pool {
         let found = state
             .entries
             .get(proxy)
+            .filter(|entry| !entry.dropped)
             .filter(|entry| filter.allows(proxy.protocol, entry.country, entry.latency))
             .map(|entry| PooledProxy::new(proxy, entry));
         drop(state);
@@ -273,7 +319,7 @@ impl Pool {
         state.turn = turn;
 
         let mut candidates: Vec<_> =
-            matching(&state.entries, filter).filter(|(proxy, _)| !except.contains(proxy)).collect();
+            matching(&state, filter).filter(|(proxy, _)| !except.contains(proxy)).collect();
         let rotation = candidates.len().div_ceil(2).max(MIN_ROTATION);
         if rotation < candidates.len() {
             candidates.select_nth_unstable_by(rotation, |(_, a), (_, b)| compare_cost(a, b));
@@ -299,8 +345,11 @@ impl Pool {
     pub fn take_due(&self, limit: usize) -> Vec<Arc<Proxy>> {
         let now = Instant::now();
         let mut state = self.state.lock();
-        let mut due: Vec<_> =
-            state.entries.iter_mut().filter(|(_, entry)| entry.next_check <= now).collect();
+        let mut due: Vec<_> = state
+            .entries
+            .iter_mut()
+            .filter(|(_, entry)| !entry.dropped && entry.next_check <= now)
+            .collect();
         due.sort_unstable_by_key(|(_, entry)| entry.next_check);
         due.truncate(limit);
         let due = due
@@ -316,7 +365,7 @@ impl Pool {
 
     /// Returns when a proxy may have become due.
     pub async fn wait_for_due(&self) {
-        let next_check = self.state.lock().entries.values().map(|entry| entry.next_check).min();
+        let next_check = self.state.lock().active().map(|(_, entry)| entry.next_check).min();
         let sleep = async {
             match next_check {
                 Some(next_check) => tokio::time::sleep_until(next_check).await,
@@ -353,7 +402,7 @@ impl Pool {
         let successes = state.successes;
         for (proxy, result) in results {
             let country = result.and_then(|(_, exit_ip)| state.country_of(exit_ip));
-            let Some(entry) = state.entries.get_mut(&proxy) else {
+            let Some(entry) = state.get_mut(&proxy) else {
                 continue;
             };
             if offline {
@@ -388,13 +437,13 @@ impl Pool {
             if entry.reliability < MIN_RELIABILITY
                 && entry.failing_since.is_some_and(|since| since < successes)
             {
-                state.entries.remove(&proxy);
+                entry.dropped = true;
             }
         }
 
         // A few proxies can't fail often enough for `OUTAGE_CHANCE`.
-        if state.entries.values().all(|entry| entry.failing_since.is_some())
-            && state.entries.values().any(|entry| entry.reliability < MIN_RELIABILITY)
+        if state.active().all(|(_, entry)| entry.failing_since.is_some())
+            && state.active().any(|(_, entry)| entry.reliability < MIN_RELIABILITY)
         {
             state.went_offline();
         }
@@ -408,14 +457,12 @@ impl Pool {
             state.went_online();
         }
         let successes = state.successes;
-        if let Some(entry) = state.entries.get_mut(proxy) {
+        if let Some(entry) = state.get_mut(proxy) {
             entry.learn(worked, successes);
             if !worked {
                 entry.next_check = Instant::now();
             }
-            if entry.reliability < MIN_RELIABILITY {
-                state.entries.remove(proxy);
-            }
+            entry.dropped = entry.reliability < MIN_RELIABILITY;
         }
         drop(state);
         if !worked {
@@ -426,7 +473,7 @@ impl Pool {
     /// Gives the proxy out last until a check shows whether it still works.
     pub fn doubt(&self, proxy: &Proxy) {
         let mut state = self.state.lock();
-        if let Some(entry) = state.entries.get_mut(proxy) {
+        if let Some(entry) = state.get_mut(proxy) {
             entry.doubted = true;
             entry.next_check = Instant::now();
         }
@@ -457,11 +504,11 @@ impl Pool {
 }
 
 fn matching<'a>(
-    entries: &'a HashMap<Arc<Proxy>, Entry>,
+    state: &'a State,
     filter: &Filter,
 ) -> impl Iterator<Item = (&'a Arc<Proxy>, &'a Entry)> {
-    entries
-        .iter()
+    state
+        .active()
         .filter(|(proxy, entry)| filter.allows(proxy.protocol, entry.country, entry.latency))
 }
 
@@ -580,6 +627,37 @@ mod tests {
         assert!(pool.contains(&proxy(1)));
         pool.report(&proxy(1), false);
         assert!(!pool.contains(&proxy(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_proxy_still_counts_as_recent_for_a_while() {
+        let window = Duration::from_mins(60);
+        let recent = |pool: &Pool| {
+            let mut ports: Vec<_> =
+                pool.take_recent(window).iter().map(|pooled| pooled.proxy.port).collect();
+            ports.sort_unstable();
+            ports
+        };
+        let pool = pool_of(1..=2);
+        for _ in 0..5_u8 {
+            pool.report(&proxy(1), false);
+        }
+        assert_eq!((pool.len(), ports(&pool)), (1, vec![2]));
+        assert_eq!(recent(&pool), [1, 2]);
+
+        advance(Duration::from_mins(30)).await;
+        pool.report(&proxy(2), true);
+        assert!(pool.take_due(10).iter().all(|proxy| proxy.port == 2));
+        advance(Duration::from_mins(31)).await;
+        assert_eq!(recent(&pool), [2]);
+
+        // It's as good as new once a check finds it working again.
+        while pool.contains(&proxy(2)) {
+            pool.report(&proxy(2), false);
+        }
+        assert_eq!(pool.len(), 0);
+        pool.add(CheckedProxy { proxy: proxy(2), latency: LATENCY, exit_ip: None });
+        assert_eq!(ports(&pool), [2]);
     }
 
     #[test]

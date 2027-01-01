@@ -27,6 +27,8 @@ pub trait ProxyRecord: Send + Sync + 'static {
     fn proxy(&self) -> &Proxy;
     fn latency(&self) -> Option<Duration>;
     fn exit_ip(&self) -> Option<Ipv4Addr>;
+    /// What `sort_by_speed` goes by.
+    fn expected_time(&self) -> Option<Duration>;
 }
 
 impl ProxyRecord for Proxy {
@@ -39,6 +41,10 @@ impl ProxyRecord for Proxy {
     }
 
     fn exit_ip(&self) -> Option<Ipv4Addr> {
+        None
+    }
+
+    fn expected_time(&self) -> Option<Duration> {
         None
     }
 }
@@ -55,16 +61,20 @@ impl ProxyRecord for CheckedProxy {
     fn exit_ip(&self) -> Option<Ipv4Addr> {
         self.exit_ip
     }
+
+    fn expected_time(&self) -> Option<Duration> {
+        Some(self.latency)
+    }
 }
 
-fn compare_timeout<T>(a: &T, b: &T) -> Ordering
+fn compare_speed<T>(a: &T, b: &T) -> Ordering
 where
     T: ProxyRecord,
 {
     let (a_proxy, b_proxy) = (a.proxy(), b.proxy());
-    a.latency()
+    a.expected_time()
         .unwrap_or(Duration::MAX)
-        .cmp(&b.latency().unwrap_or(Duration::MAX))
+        .cmp(&b.expected_time().unwrap_or(Duration::MAX))
         .then_with(move || a_proxy.protocol.cmp(&b_proxy.protocol))
         .then_with(move || a_proxy.host.cmp(&b_proxy.host))
         .then_with(move || a_proxy.port.cmp(&b_proxy.port))
@@ -470,7 +480,7 @@ where
     T: ProxyRecord,
 {
     if config.output.sort_by_speed {
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
     } else {
         proxies.sort_by_cached_key(move |record| natural_sort_key(record.proxy()));
     }
@@ -513,15 +523,17 @@ where
     drop(proxies);
 
     // A file held open somewhere must not cost the formats that can be saved.
+    // proxies_pretty.json goes last, so that a program can wait for it to change
+    // and find everything else in place.
     let mut committed = Ok(());
+    if let Some((directory_path, staging_path)) = txt_paths {
+        committed =
+            keep_both_errors(committed, commit_directory(&staging_path, &directory_path).await);
+    }
     if let Some(paths) = json_paths {
         for (path, _) in paths {
             committed = keep_both_errors(committed, commit_file(&tmp_path(&path), &path).await);
         }
-    }
-    if let Some((directory_path, staging_path)) = txt_paths {
-        committed =
-            keep_both_errors(committed, commit_directory(&staging_path, &directory_path).await);
     }
     committed?;
 
@@ -611,8 +623,8 @@ mod tests {
 
     use super::{
         CheckedProxy, Config, Proxy, ProxyAuth, ProxyListJson, ProxyType, WRITE_BUFFER_BYTES,
-        commit_directory, compare_timeout, count_by_protocol, lookup, natural_sort_key,
-        save_proxies, summary, write_proxy_list_to_file,
+        commit_directory, compare_speed, count_by_protocol, lookup, natural_sort_key, save_proxies,
+        summary, write_proxy_list_to_file,
     };
     use crate::{
         config::tests::{temp_directory, test_config},
@@ -697,7 +709,7 @@ mod tests {
             checked(proxy("2.2.2.2", 80), Duration::from_millis(900)),
             checked(proxy("3.3.3.3", 80), Duration::from_millis(100)),
         ];
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
 
         let hosts: Vec<_> = proxies.iter().map(|p| p.proxy.host.as_str()).collect();
         assert_eq!(hosts, ["3.3.3.3", "2.2.2.2", "1.1.1.1"]);
@@ -707,7 +719,7 @@ mod tests {
     #[test]
     fn speed_ties_are_broken_by_identity() {
         let mut proxies = [proxy("2.2.2.2", 80), proxy("1.1.1.1", 8080), proxy("1.1.1.1", 80)];
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
 
         let order: Vec<_> = proxies.iter().map(|p| p.to_compact_string(false)).collect();
         assert_eq!(order, ["1.1.1.1:80", "1.1.1.1:8080", "2.2.2.2:80"]);
@@ -1085,7 +1097,7 @@ mod tests {
             password: CompactString::const_new("pass"),
         }));
         let mut proxies = [checked(with_auth, latency), checked(proxy("1.1.1.1", 80), latency)];
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
 
         let order: Vec<_> = proxies.iter().map(|p| p.proxy.to_compact_string(false)).collect();
         assert_eq!(order, ["1.1.1.1:80", "user:pass@1.1.1.1:80"]);

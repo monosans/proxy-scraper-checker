@@ -396,11 +396,11 @@ async fn stage_json<T>(
 where
     T: ProxyRecord,
 {
-    let ip_dbs = Arc::new(IpDbs::open(config).await);
+    let ip_dbs = IpDbs::open(config).await;
 
     let tasks = paths.each_ref().map(move |entry| {
         let proxies = Arc::clone(proxies);
-        let ip_dbs = Arc::clone(&ip_dbs);
+        let ip_dbs = ip_dbs.clone();
         let (path, pretty) = (entry.0.clone(), entry.1);
         tokio::task::spawn_blocking(move || {
             let list = ProxyListJson { proxies: &proxies, ip_dbs: &ip_dbs };
@@ -1096,7 +1096,7 @@ mod tests {
         let _cache = cache::take().await;
         let path = cache::database_path(ipdb::DbType::Geo).await;
         std::fs::write(path, cache::city_database()).unwrap();
-        let geo = Some(ipdb::DbType::Geo.open_mmap().await.unwrap());
+        let geo = Some(Arc::new(ipdb::DbType::Geo.open_mmap().await.unwrap()));
 
         let proxies = exit_at(Ipv4Addr::new(5, 6, 7, 8));
         let list = ProxyListJson { proxies: &proxies, ip_dbs: &IpDbs { asn: None, geo } };
@@ -1116,7 +1116,7 @@ mod tests {
         let _cache = cache::take().await;
         let path = cache::database_path(ipdb::DbType::Asn).await;
         std::fs::write(path, cache::damaged_database()).unwrap();
-        let asn_db = ipdb::DbType::Asn.open_mmap().await.unwrap();
+        let asn_db = Arc::new(ipdb::DbType::Asn.open_mmap().await.unwrap());
         let logs = capture_logs();
 
         let address = IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8));

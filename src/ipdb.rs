@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use color_eyre::eyre::{OptionExt as _, WrapErr as _, eyre};
 use tokio::io::AsyncWriteExt as _;
@@ -308,10 +308,10 @@ impl DbType {
 }
 
 /// The databases the config asks for, except those that can't be opened.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct IpDbs {
-    pub asn: Option<IpDb>,
-    pub geo: Option<IpDb>,
+    pub asn: Option<Arc<IpDb>>,
+    pub geo: Option<Arc<IpDb>>,
 }
 
 impl IpDbs {
@@ -321,7 +321,7 @@ impl IpDbs {
                 return None;
             }
             match db_type.open_mmap().await {
-                Ok(db) => Some(db),
+                Ok(db) => Some(Arc::new(db)),
                 Err(e) => {
                     tracing::warn!(
                         "{} data will be missing from the output: {}",

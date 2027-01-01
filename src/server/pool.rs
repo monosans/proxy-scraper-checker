@@ -99,7 +99,7 @@ struct State {
     turn: u64,
     // How many times a proxy worked, whichever it was.
     successes: u64,
-    ip_dbs: Arc<IpDbs>,
+    ip_dbs: IpDbs,
     // How likely the proxies are to have failed this many times in a row on
     // their own. Any that works starts the row over.
     failing_chance: f64,
@@ -112,7 +112,7 @@ impl Default for State {
             entries: HashMap::default(),
             turn: 0,
             successes: 0,
-            ip_dbs: Arc::default(),
+            ip_dbs: IpDbs::default(),
             failing_chance: 1.0,
             offline: false,
         }
@@ -481,14 +481,16 @@ impl Pool {
     }
 
     /// What to look exit IPs up in.
-    pub fn ip_dbs(&self) -> Arc<IpDbs> {
-        Arc::clone(&self.state.lock().ip_dbs)
+    pub fn ip_dbs(&self) -> IpDbs {
+        self.state.lock().ip_dbs.clone()
     }
 
-    /// Every proxy gets the country the new database has for it.
-    pub fn set_ip_dbs(&self, ip_dbs: IpDbs) {
+    /// Every proxy gets the country the new database has for it. One that couldn't
+    /// be opened doesn't take the place of the one in use.
+    pub fn set_ip_dbs(&self, IpDbs { asn, geo }: IpDbs) {
         let mut state = self.state.lock();
-        state.ip_dbs = Arc::new(ip_dbs);
+        state.ip_dbs.asn = asn.or_else(|| state.ip_dbs.asn.take());
+        state.ip_dbs.geo = geo.or_else(|| state.ip_dbs.geo.take());
         let countries: Vec<_> = state
             .entries
             .iter()
@@ -835,7 +837,10 @@ mod tests {
         let _cache = cache::take().await;
         let path = cache::database_path(DbType::Geo).await;
         std::fs::write(&path, cache::country_database()).unwrap();
-        let open = async || IpDbs { asn: None, geo: Some(DbType::Geo.open_mmap().await.unwrap()) };
+        let open = async || IpDbs {
+            asn: None,
+            geo: Some(Arc::new(DbType::Geo.open_mmap().await.unwrap())),
+        };
         let in_germany = Filter { countries: vec!["DE".parse().unwrap()], ..any() };
         let in_france = Filter { countries: vec!["FR".parse().unwrap()], ..any() };
 
@@ -852,6 +857,7 @@ mod tests {
         std::fs::write(&new, cache::city_database()).unwrap();
         std::fs::rename(new, path).unwrap();
         check_all(&pool, true);
+        pool.set_ip_dbs(IpDbs::default());
         assert!(pool.has(&in_germany));
         pool.set_ip_dbs(open().await);
         assert!(!pool.has(&in_germany));

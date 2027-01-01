@@ -12,7 +12,7 @@ const USERNAME_HELP: &str = "It can be any, or made of country-us,gb protocol-so
                              max_latency-2 and session-anyname, joined with '-'";
 
 /// An ISO 3166-1 alpha-2 code in upper case.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Country([u8; 2]);
 

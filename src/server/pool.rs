@@ -202,6 +202,19 @@ impl Pool {
         counts
     }
 
+    /// The most common ones first.
+    #[cfg(feature = "tui")]
+    pub fn count_by_country(&self) -> Vec<(Country, usize)> {
+        let mut counts = std::collections::BTreeMap::<Country, usize>::new();
+        for country in self.state.lock().entries.values().filter_map(|entry| entry.country) {
+            let count = counts.entry(country).or_default();
+            *count = count.saturating_add(1);
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        counts
+    }
+
     /// Takes in a proxy that has just passed a check.
     pub fn add(&self, checked: CheckedProxy) {
         let CheckedProxy { proxy, latency, exit_ip } = checked;
@@ -755,6 +768,8 @@ mod tests {
         assert!(!pool.has(&in_france));
 
         // Known also while the database is being replaced.
+        #[cfg(feature = "tui")]
+        assert_eq!(pool.count_by_country(), [("DE".parse().unwrap(), 1)]);
         pool.set_geo_db(None);
         check_all(&pool, true);
         assert!(pool.has(&in_germany));

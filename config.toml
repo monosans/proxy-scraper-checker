@@ -16,7 +16,8 @@ debug = false
 # Where results are written. Ignored in Docker, which always uses the ./out volume.
 path = "./out"
 
-# true = fastest first, measured as the time to complete the whole check request.
+# true = fastest first, measured as the time to complete the whole check request. The
+# server puts those that often fail after the ones that rarely do.
 # false = by protocol, IP and port, which is stable between runs.
 sort_by_speed = true
 

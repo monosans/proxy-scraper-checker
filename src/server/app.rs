@@ -12,12 +12,15 @@ use compact_str::{CompactString, format_compact};
 use rustls::ClientConfig;
 use tokio::{
     net::TcpListener,
+    sync::Notify,
     task::JoinSet,
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{filter::Filter, gateway, pool::Pool};
+#[cfg(feature = "tui")]
+use super::filter::Filter;
+use super::{gateway, history::History, pool::Pool};
 use crate::{
     checker::{check_each, resolve_check_url},
     config::{Config, ServerConfig},
@@ -34,6 +37,10 @@ use crate::{
 
 // How old the pool may get before the sources are gone through again.
 const MAX_UPDATE_INTERVAL: Duration = Duration::from_hours(1);
+// How often the files are brought up to date, and how lately the proxies in them
+// worked.
+const SAVE_INTERVAL: Duration = Duration::from_mins(10);
+const SAVED_WORKED_WITHIN: Duration = MAX_UPDATE_INTERVAL;
 // It's done sooner when half of the proxies are gone, but not without a rest
 // for the sources and the network.
 const MIN_UPDATE_INTERVAL: Duration = Duration::from_mins(10);
@@ -44,6 +51,7 @@ const MIN_RETRY_INTERVAL: Duration = Duration::from_mins(1);
 #[derive(Clone, Copy)]
 pub struct LastUpdate {
     pub finished: Instant,
+    pub took: Duration,
     pub proxies_then: usize,
     // How many updates in a row left the pool empty.
     pub fruitless: u32,
@@ -59,7 +67,7 @@ impl LastUpdate {
         } else if offline || proxies_now < self.proxies_then.div_ceil(2) {
             MIN_UPDATE_INTERVAL
         } else {
-            MAX_UPDATE_INTERVAL
+            MAX_UPDATE_INTERVAL.saturating_sub(self.took).max(MIN_UPDATE_INTERVAL)
         };
         interval.saturating_sub(now.saturating_duration_since(self.finished))
     }
@@ -72,6 +80,8 @@ pub struct Server {
     /// Any number, another one in every server.
     pub instance: u64,
     pub last_update: parking_lot::Mutex<Option<LastUpdate>>,
+    pub updated: Notify,
+    pub history: parking_lot::Mutex<History>,
     /// What clients of the rotating proxy asked for, and how much of it no
     /// proxy could deliver.
     pub requests: AtomicUsize,
@@ -95,17 +105,9 @@ impl Server {
 
     async fn check(
         self: &Arc<Self>,
-        mut proxies: Vec<Proxy>,
+        proxies: Vec<Proxy>,
         token: CancellationToken,
     ) -> crate::Result<()> {
-        proxies.retain(|proxy| {
-            let is_new = !self.pool.contains(proxy);
-            #[cfg(feature = "tui")]
-            if !is_new {
-                drop(self.events.send(Event::App(AppEvent::ProxyKept(proxy.protocol))));
-            }
-            is_new
-        });
         let max_workers = self
             .config
             .checking
@@ -137,6 +139,7 @@ impl Server {
             !self.settings.host.is_loopback() || checked.proxy.port == self.settings.port.get();
         let patience = self.config.checking.connect_timeout;
         if !(may_be_us && gateway::leads_back(&checked.proxy, self.instance, patience).await) {
+            self.history.lock().worked(&checked.proxy);
             self.pool.add(checked);
         }
     }
@@ -183,7 +186,7 @@ impl Server {
         }
     }
 
-    async fn update(self: &Arc<Self>, token: CancellationToken) -> crate::Result<CompactString> {
+    async fn update(self: &Arc<Self>, token: CancellationToken) -> crate::Result<()> {
         #[cfg(feature = "tui")]
         self.enter(Stage::Scraping);
         // Windows can't replace a database that is open.
@@ -197,8 +200,40 @@ impl Server {
         .await;
         self.open_geo_db().await;
 
-        self.check(collected?, token).await?;
-        self.save().await
+        let mut proxies = collected?;
+        self.leave_due(&mut proxies);
+        self.check(proxies, token).await?;
+        if self.pool.is_offline() || self.pool.len() == 0 {
+            self.history.lock().clear();
+        }
+        Ok(())
+    }
+
+    // The ones in the pool have checks of their own.
+    fn leave_due(&self, proxies: &mut Vec<Proxy>) {
+        let pooled: Vec<_> = proxies.extract_if(.., |proxy| self.pool.contains(proxy)).collect();
+        let mut history = self.history.lock();
+        let passed_over = history.pass_over(proxies);
+        for proxy in &pooled {
+            history.worked(proxy);
+        }
+        drop(history);
+
+        #[cfg(feature = "tui")]
+        {
+            let pooled = pooled.iter().map(|proxy| AppEvent::ProxyKept(proxy.protocol));
+            let failed = passed_over.iter().map(|proxy| AppEvent::ProxyChecked(proxy.protocol));
+            for event in pooled.chain(failed) {
+                drop(self.events.send(Event::App(event)));
+            }
+        }
+        if !passed_over.is_empty() {
+            tracing::info!(
+                "Leaving out {} {} that kept failing",
+                grouped(passed_over.len()),
+                plural(passed_over.len(), "proxy", "proxies")
+            );
+        }
     }
 
     #[cfg(feature = "tui")]
@@ -243,7 +278,7 @@ impl Server {
     }
 
     async fn save(&self) -> crate::Result<CompactString> {
-        let proxies = self.pool.list(&Filter::default());
+        let proxies = self.pool.take_recent(SAVED_WORKED_WITHIN);
         if proxies.is_empty() {
             return Ok(CompactString::const_new(output::NOTHING_TO_SAVE));
         }
@@ -271,17 +306,27 @@ impl Server {
             return Ok(CompactString::const_new(output::NOTHING_TO_SAVE));
         }
 
+        tokio::join!(self.keep_updating(&token), self.keep_saving(&token));
+        self.save().await
+    }
+
+    async fn keep_updating(self: &Arc<Self>, token: &CancellationToken) {
         let mut fruitless = 0;
         loop {
-            match self.update(token.clone()).await {
-                Ok(summary) if token.is_cancelled() => return Ok(summary),
-                Ok(_) => {}
-                Err(e) => tracing::error!("Update failed: {}", pretty_error(&e)),
+            let started = Instant::now();
+            if let Err(e) = self.update(token.clone()).await {
+                tracing::error!("Update failed: {}", pretty_error(&e));
+            }
+            if token.is_cancelled() {
+                return;
             }
 
             let proxies_then = self.pool.len();
-            let last_update = LastUpdate { finished: Instant::now(), proxies_then, fruitless };
+            let took = started.elapsed();
+            let last_update =
+                LastUpdate { finished: Instant::now(), took, proxies_then, fruitless };
             *self.last_update.lock() = Some(last_update);
+            self.updated.notify_one();
             fruitless = if proxies_then == 0 { fruitless.saturating_add(1) } else { 0 };
 
             #[cfg(feature = "tui")]
@@ -292,9 +337,27 @@ impl Server {
             {
                 tokio::select! {
                     biased;
-                    () = token.cancelled() => return self.save().await,
+                    () = token.cancelled() => return,
                     () = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
+            }
+        }
+    }
+
+    // Until the first update is over, the files of the last run have more.
+    async fn keep_saving(&self, token: &CancellationToken) {
+        loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return,
+                () = self.updated.notified() => {}
+                () = tokio::time::sleep(SAVE_INTERVAL) => {}
+            }
+            if self.is_starting() || self.pool.is_offline() {
+                continue;
+            }
+            if let Err(e) = self.save().await {
+                tracing::error!("Failed to save the proxies: {}", pretty_error(&e));
             }
         }
     }
@@ -375,6 +438,8 @@ pub async fn run(
         pool: Pool::default(),
         instance: fastrand::u64(..),
         last_update: parking_lot::Mutex::default(),
+        updated: Notify::new(),
+        history: parking_lot::Mutex::default(),
         requests: AtomicUsize::default(),
         failed_requests: AtomicUsize::default(),
         #[cfg(feature = "tui")]
@@ -406,13 +471,14 @@ pub mod tests {
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpListener,
+        sync::Notify,
         time::{Instant, sleep, timeout},
     };
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        Filter, LastUpdate, MAX_UPDATE_INTERVAL, MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, Pool,
-        Server, gateway, listen,
+        LastUpdate, MAX_UPDATE_INTERVAL, MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, Pool, Server,
+        gateway, listen,
     };
     #[cfg(feature = "tui")]
     use crate::event::{AppEvent, Event};
@@ -424,6 +490,7 @@ pub mod tests {
         },
         proxy::{CheckedProxy, Proxy, ProxyType},
         raw_config::{Mode, RawConfig, SourceConfig},
+        server::filter::Filter,
         utils::is_container,
     };
 
@@ -479,6 +546,8 @@ pub mod tests {
             pool: Pool::default(),
             instance: fastrand::u64(..),
             last_update: parking_lot::Mutex::default(),
+            updated: Notify::new(),
+            history: parking_lot::Mutex::default(),
             requests: AtomicUsize::default(),
             failed_requests: AtomicUsize::default(),
             #[cfg(feature = "tui")]
@@ -496,8 +565,12 @@ pub mod tests {
             latency = latency.saturating_add(Duration::from_millis(100));
             server.pool.add(CheckedProxy { proxy, latency, exit_ip: None });
         }
-        *server.last_update.lock() =
-            Some(LastUpdate { finished: Instant::now(), proxies_then, fruitless: 0 });
+        *server.last_update.lock() = Some(LastUpdate {
+            finished: Instant::now(),
+            took: Duration::ZERO,
+            proxies_then,
+            fruitless: 0,
+        });
         server
     }
 
@@ -511,12 +584,18 @@ pub mod tests {
             };
             [MIN_RETRY_INTERVAL, MIN_UPDATE_INTERVAL, MAX_UPDATE_INTERVAL].map(is_due_after)
         };
-        let update = LastUpdate { finished: start, proxies_then: 100, fruitless: 0 };
+        let update =
+            LastUpdate { finished: start, took: Duration::ZERO, proxies_then: 100, fruitless: 0 };
         assert_eq!(due(update, 100, false), [false, false, true]);
         assert_eq!(due(update, 50, false), [false, false, true]);
         assert_eq!(due(update, 49, false), [false, true, true]);
         assert_eq!(due(update, 100, true), [false, true, true]);
         assert_eq!(due(update, 0, false), [true, true, true]);
+        // An update an hour, however long each takes, but never without a rest.
+        let took = MAX_UPDATE_INTERVAL.checked_sub(MIN_UPDATE_INTERVAL).unwrap();
+        for took in [took, MAX_UPDATE_INTERVAL.saturating_mul(2)] {
+            assert_eq!(due(LastUpdate { took, ..update }, 100, false), [false, true, true]);
+        }
         // A source that has nothing isn't asked every minute forever.
         let fruitless = LastUpdate { proxies_then: 0, fruitless: 9, ..update };
         assert_eq!(due(fruitless, 0, false), [false, true, true]);
@@ -556,6 +635,24 @@ pub mod tests {
             server.admit(CheckedProxy { proxy, latency: Duration::ZERO, exit_ip: None });
         assert!(timeout(Duration::from_millis(100), admission).await.is_err());
         assert_eq!(server.pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_update_leaves_out_what_is_known_already() {
+        let proxy = |port| http_proxy(SocketAddr::from(([192, 0, 2, 1], port)));
+        let server = server_with(vec![proxy(1)]).await;
+        let proxies = || (1..=1_000).map(proxy).collect::<Vec<_>>();
+        for _ in 0..3_u8 {
+            let mut due = proxies();
+            server.leave_due(&mut due);
+            assert_eq!(due.len(), 999);
+            assert!(!due.contains(&proxy(1)));
+        }
+        server.pool.add(CheckedProxy { proxy: proxy(2), latency: Duration::ZERO, exit_ip: None });
+        let mut due = proxies();
+        server.leave_due(&mut due);
+        assert!(due.len() < 500, "{}", due.len());
+        assert!(!due.contains(&proxy(2)));
     }
 
     #[tokio::test]
@@ -605,16 +702,6 @@ pub mod tests {
         .await
     }
 
-    async fn first_proxy(server: &Server) {
-        timeout(Duration::from_secs(20), async {
-            while server.pool.len() == 0 || server.is_starting() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
     #[tokio::test]
     async fn a_restart_begins_with_the_proxies_saved_at_the_end() {
         // A container saves to ./out whatever the config says.
@@ -630,11 +717,19 @@ pub mod tests {
         let first = updating_server(output.clone(), source.to_str().unwrap().into()).await;
         let token = CancellationToken::new();
         let running = tokio::spawn(Arc::clone(&first).keep_updated(token.clone()));
-        first_proxy(&first).await;
+        let all = output.join("proxies").join("all.txt");
+        timeout(Duration::from_secs(20), async {
+            while !all.exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!first.is_starting());
         std::fs::remove_dir_all(output.join("proxies")).unwrap();
         token.cancel();
         timeout(Duration::from_secs(20), running).await.unwrap().unwrap().unwrap();
-        let saved = std::fs::read_to_string(output.join("proxies").join("all.txt")).unwrap();
+        let saved = std::fs::read_to_string(all).unwrap();
         assert_eq!(saved.trim_end(), format!("http://{proxy}"));
 
         let second = updating_server(output.clone(), source.to_str().unwrap().into()).await;

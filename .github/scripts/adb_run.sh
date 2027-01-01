@@ -73,10 +73,10 @@ fi
 pull() {
   local log
   for _ in 1 2 3 4 5; do
+    timeout 60 adb wait-for-device || return
     log="$(adb pull "$1" "$2" 2>&1)" && return
     echo "${log}" >&2
     sleep 2
-    adb wait-for-device
   done
   return 1
 }

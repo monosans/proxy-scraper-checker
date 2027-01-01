@@ -1,9 +1,9 @@
 //! The working proxies, and how well each of them has been working.
 //!
-//! Free proxies come and go: one that has just passed a check fails the next
-//! one about half of the time. So a proxy isn't simply alive or dead here. Every
-//! result moves its reliability, which decides how often it is given out and
-//! when it is dropped.
+//! A free proxy isn't simply alive or dead: most work now and then, and one that
+//! has just passed a check fails the next one more often than not. A few work
+//! nearly always. So every result moves the reliability of a proxy, which
+//! decides how often it is given out and when it is dropped.
 
 use std::{
     cmp::Ordering,
@@ -23,19 +23,24 @@ use crate::{
 };
 
 // How much the last result weighs against all the ones before it.
-const LEARNING_RATE: f64 = 0.3;
-const NEW_PROXY_RELIABILITY: f64 = 0.5;
-// Five failures in a row for a new proxy, seven for one that never failed.
-const MIN_RELIABILITY: f64 = 0.1;
+const LEARNING_RATE: f64 = 0.2;
+// How often a proxy that passed its first check passes the next ones.
+pub const NEW_PROXY_RELIABILITY: f64 = 0.3;
+// Three failures in a row for a new proxy, nine for one that never failed.
+const MIN_RELIABILITY: f64 = 0.16;
 
-// A proxy that keeps working is checked less and less often.
+// The more is known about a proxy, the less often it's checked.
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_CHECK_INTERVAL: Duration = Duration::from_mins(5);
+const MAX_CHECK_INTERVAL: Duration = Duration::from_mins(10);
+// A failure is no news from a proxy worse than this. A better one may have died,
+// and clients are getting it.
+const GOOD_RELIABILITY: f64 = 0.5;
 
 // What a failed try costs, next to the latency of the one that works.
 const FAILURE_COST_SECONDS: f64 = 5.0;
 
-// The better half is given out in turn, or this many if the half is smaller.
+// The best quarter is given out in turn, or this many if the quarter is smaller.
+const ROTATION_ONE_IN: usize = 4;
 const MIN_ROTATION: usize = 10;
 
 // Checks that all fail are put down to our own network once it's less likely
@@ -317,7 +322,7 @@ impl Pool {
         found
     }
 
-    /// The next proxy to use: out of the better half of those that match, the
+    /// The next proxy to use: out of the best quarter of those that match, the
     /// one that has gone unused for the longest.
     pub fn next(&self, filter: &Filter, except: &[Arc<Proxy>]) -> Option<PooledProxy> {
         let mut state = self.state.lock();
@@ -326,7 +331,7 @@ impl Pool {
 
         let mut candidates: Vec<_> =
             matching(&state, filter).filter(|(proxy, _)| !except.contains(proxy)).collect();
-        let rotation = candidates.len().div_ceil(2).max(MIN_ROTATION);
+        let rotation = candidates.len().div_ceil(ROTATION_ONE_IN).max(MIN_ROTATION);
         if rotation < candidates.len() {
             candidates.select_nth_unstable_by(rotation, |(_, a), (_, b)| compare_cost(a, b));
             candidates.truncate(rotation);
@@ -420,10 +425,10 @@ impl Pool {
             let is_doubted = is_due_again && entry.doubted;
             entry.learn(result.is_some(), successes);
             entry.doubted = is_doubted;
-            entry.check_interval = if result.is_some() {
-                entry.check_interval.saturating_mul(2).min(MAX_CHECK_INTERVAL)
-            } else {
+            entry.check_interval = if result.is_none() && entry.reliability >= GOOD_RELIABILITY {
                 MIN_CHECK_INTERVAL
+            } else {
+                entry.check_interval.saturating_mul(2).min(MAX_CHECK_INTERVAL)
             };
             if !is_due_again {
                 entry.check_after(entry.check_interval, now);
@@ -592,8 +597,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_better_half_is_in_use() {
-        let pool = pool_of(1..=30);
+    fn only_the_best_quarter_is_in_use() {
+        let pool = pool_of(1..=60);
         let mut used: Vec<_> = repeat_with(|| next_port(&pool)).take(60).collect();
         used.sort_unstable();
         used.dedup();
@@ -626,7 +631,7 @@ mod tests {
     #[test]
     fn a_proxy_that_keeps_failing_is_dropped() {
         let pool = pool_of(1..=1);
-        for _ in 0..4_u8 {
+        for _ in 0..2_u8 {
             pool.report(&proxy(1), false);
         }
         assert!(pool.contains(&proxy(1)));
@@ -644,7 +649,7 @@ mod tests {
             ports
         };
         let pool = pool_of(1..=2);
-        for _ in 0..5_u8 {
+        for _ in 0..3_u8 {
             pool.report(&proxy(1), false);
         }
         assert_eq!((pool.len(), ports(&pool)), (1, vec![2]));
@@ -710,14 +715,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_proxy_that_works_is_checked_less_and_less() {
+    async fn a_proxy_is_checked_less_and_less() {
         let pool = pool_of(1..=1);
         let mut waits = Vec::new();
-        for _ in 0..6_u8 {
+        // A failure doesn't change that while it's no surprise.
+        for worked in [false, true, true, false, true, true, true] {
             let started = tokio::time::Instant::now();
             wait_until_due(&pool).await;
             assert!(pool.take_due(10).is_empty());
-            check_all(&pool, true);
+            check_all(&pool, worked);
             waits.push(started.elapsed());
         }
         // Each is up to a quarter longer or shorter.
@@ -829,7 +835,7 @@ mod tests {
     #[test]
     fn latency_follows_the_checks() {
         let pool = pool_of(10..=10);
-        for _ in 0..30_u8 {
+        for _ in 0..40_u8 {
             pool.finish_round(vec![(Arc::new(proxy(10)), Some((LATENCY, None)))]);
         }
         let latency = pool.list(&any()).first().unwrap().latency;

@@ -281,6 +281,21 @@ async fn crossterm_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>,
     drop(tx.send(Event::App(AppEvent::InputLost)));
 }
 
+// With a Cyrillic layout on, a key comes as the Cyrillic letter it has there, even
+// together with Ctrl. This is the Latin letter on the same key.
+fn latin(code: KeyCode) -> KeyCode {
+    let KeyCode::Char(letter) = code else {
+        return code;
+    };
+    KeyCode::Char(match letter.to_lowercase().next().unwrap_or(letter) {
+        '\u{439}' => 'q',
+        '\u{441}' => 'c',
+        '\u{43b}' => 'k',
+        '\u{43e}' => 'j',
+        other => other,
+    })
+}
+
 fn handle_key(
     key_event: &crossterm::event::KeyEvent,
     state: &mut State,
@@ -288,13 +303,13 @@ fn handle_key(
     logger_state: &TuiWidgetState,
 ) -> bool {
     let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
-    match key_event.code {
-        KeyCode::Char('c' | 'C') if ctrl => {
+    match latin(key_event.code) {
+        KeyCode::Char('c') if ctrl => {
             state.mode = Mode::Quit;
             token.cancel();
             true
         }
-        KeyCode::Esc | KeyCode::Char('q' | 'Q') if !ctrl => {
+        KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
             // Everything is checked by the time saving starts.
             state.stopped |= matches!(state.mode, Mode::Running) && state.stage != Stage::Saving;
             state.mode = state.mode.next();
@@ -513,9 +528,11 @@ mod tests {
             KeyCode::Up,
             KeyCode::PageUp,
             KeyCode::Char('k'),
+            KeyCode::Char('\u{43b}'),
             KeyCode::Down,
             KeyCode::PageDown,
             KeyCode::Char('j'),
+            KeyCode::Char('\u{43e}'),
             KeyCode::End,
         ] {
             assert!(redraws(press(code, KeyModifiers::NONE)));
@@ -527,6 +544,16 @@ mod tests {
         assert!(redraws(Event::App(AppEvent::Stage(Stage::Saving))));
         assert!(matches!(state.mode, Mode::Running));
         assert!(!token.is_cancelled());
+    }
+
+    #[test]
+    fn k_scrolls_up_and_j_down_in_either_layout() {
+        let token = CancellationToken::new();
+        for (key, up) in [('k', true), ('\u{43b}', true), ('j', false), ('\u{43e}', false)] {
+            let mut state = State::default();
+            apply(&mut state, &token, press(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(state.scrolled, up, "{key}");
+        }
     }
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -568,16 +595,19 @@ mod tests {
 
     #[test]
     fn ctrl_c_quits_at_once_but_ctrl_q_does_nothing() {
-        let mut state = State::default();
-        let token = CancellationToken::new();
+        // The same keys with a Latin and with a Cyrillic layout.
+        for (q, c) in [('q', 'c'), ('Q', 'C'), ('\u{439}', '\u{441}'), ('\u{419}', '\u{421}')] {
+            let mut state = State::default();
+            let token = CancellationToken::new();
 
-        apply(&mut state, &token, press(KeyCode::Char('q'), KeyModifiers::CONTROL));
-        assert!(matches!(state.mode, Mode::Running));
-        assert!(!token.is_cancelled());
+            apply(&mut state, &token, press(KeyCode::Char(q), KeyModifiers::CONTROL));
+            assert!(matches!(state.mode, Mode::Running), "{q}");
+            assert!(!token.is_cancelled(), "{q}");
 
-        apply(&mut state, &token, press(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(matches!(state.mode, Mode::Quit));
-        assert!(token.is_cancelled());
+            apply(&mut state, &token, press(KeyCode::Char(c), KeyModifiers::CONTROL));
+            assert!(matches!(state.mode, Mode::Quit), "{c}");
+            assert!(token.is_cancelled(), "{c}");
+        }
     }
 
     #[test]

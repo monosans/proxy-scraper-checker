@@ -500,7 +500,7 @@ The JSON has the same fields as [`proxies.json`](#output), network owner and loc
 
 ### How it stays fresh
 
-- Every proxy is checked again after about 30 seconds, and then less and less often, down to about every 10 minutes. When a reliable one fails, the next check is about 30 seconds away again. The ones that keep failing are dropped.
+- Every proxy is checked again after about 30 seconds, and then less and less often, down to about every 10 minutes. When a reliable one fails, the next check is about 30 seconds away again. Checks wait for their turn when `max_concurrent_checks` is low for the number of proxies. Proxies that keep failing are dropped.
 - The sources are read again every hour, or sooner when half of the proxies are gone.
 - Most proxies in public lists never work. One that failed three times in a row is only checked about every sixth time from then on, unless it worked within the last day. That saves about three quarters of the checks, and a restart doesn't forget it.
 - The fastest and most reliable quarter of the proxies takes turns, or 10 if the quarter is smaller.

@@ -598,28 +598,28 @@ fn proxies_line(config: &Config, state: &State, width: usize) -> Vec<Line<'stati
 
 // As many as fit on the line, the most common ones first.
 fn countries_line(countries: &[(Country, usize)], width: usize) -> Option<Line<'static>> {
+    let more = |left: usize| match left {
+        0 => Span::default(),
+        _ => Span::styled(format!("{GAP}+{left} more"), dim()),
+    };
     let mut line = vec![named("Countries")];
-    let mut shown = 0_usize;
-    let more = |left: usize| Span::styled(format!("{GAP}+{left} more"), dim());
-    for (country, count) in countries {
-        let mut entry = Vec::from(counted(&country.to_compact_string(), *count));
-        if shown != 0 {
-            entry.insert(0, gap());
+    let mut best = None;
+    for (shown, (country, count)) in (1_usize..).zip(countries) {
+        if shown != 1 {
+            line.push(gap());
         }
-        let left = countries.len().saturating_sub(shown).saturating_sub(1);
-        let room = if left == 0 { 0 } else { more(left).width() };
-        if !fits(&line, &entry, width.saturating_sub(room)) {
+        line.extend(counted(&country.to_compact_string(), *count));
+        if line_width(&line) > width {
             break;
         }
-        line.extend(entry);
-        shown = shown.saturating_add(1);
+        let rest = more(countries.len().saturating_sub(shown));
+        if line_width(&line).saturating_add(rest.width()) <= width {
+            best = Some((line.len(), rest));
+        }
     }
-    if shown == 0 {
-        return None;
-    }
-    if shown < countries.len() {
-        line.push(more(countries.len().saturating_sub(shown)));
-    }
+    let (len, rest) = best?;
+    line.truncate(len);
+    line.push(rest);
     Some(line.into())
 }
 
@@ -1025,7 +1025,7 @@ mod tests {
     };
     use tui_logger::TuiWidgetState;
 
-    use super::{FILLED, Meter, database_row, draw, latency, scale, wrap};
+    use super::{FILLED, Meter, countries_line, database_row, draw, latency, scale, wrap};
     use crate::{
         config::{Config, tests::test_config},
         event::{FastProxy, ServerStatus, Stage},
@@ -1723,6 +1723,17 @@ mod tests {
             assert!(screen.contains(shown), "{screen}");
         }
         assert!(!render(&config, &state, 28, 30).contains("Countries"));
+    }
+
+    #[test]
+    fn the_last_countries_need_no_room_for_a_count_of_the_rest() {
+        let countries = ["DE", "FR"].map(|code| (code.parse().unwrap(), 1));
+        let whole = countries_line(&countries, 100).unwrap();
+        assert_eq!(countries_line(&countries, whole.width()), Some(whole.clone()));
+        assert!(
+            countries_line(&countries, whole.width().saturating_sub(1))
+                .is_none_or(|line| line.to_string().ends_with("+1 more"))
+        );
     }
 
     #[tokio::test]

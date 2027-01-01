@@ -52,7 +52,7 @@ futures = { version = "=0.3.34", default-features = false, features = [
 http = "=1.6.0"
 httpdate = "=1.0.4"
 hyper = { version = "=1.13.1", features = ["client", "http1", "server"] }
-hyper-util = { version = "=0.1.22", features = [
+hyper-util = { version = "=0.1.23", features = [
   "client-legacy",
   "client-proxy",
   "tokio",

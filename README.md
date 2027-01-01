@@ -598,7 +598,7 @@ The JSON files hold an array of entries like this one:
 
 Stopping a run early writes out the working proxies found so far, whether from the [keys](#keys) above or with `Ctrl-C` or `SIGTERM` when there is no TUI. A run that ends with no proxies to write leaves the previous run's files as they were.
 
-`proxies_pretty.json` is replaced last. To do something with every new list, such as publishing it, wait for that file to change: the others are up to date by then.
+`proxies_pretty.json` is replaced last. To do something with every new list, such as publishing it, wait for that file to change: the others are up to date by then, except one that couldn't be saved, which the log tells.
 
 With `sort_by_speed = false` the text files list the same proxies in the same order on every run, so committing them to a repository shows a diff only when the list changed.
 

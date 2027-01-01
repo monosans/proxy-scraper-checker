@@ -77,7 +77,7 @@ regex = { version = "=1.13.2", default-features = false, features = [
   "perf",
   "std",
 ] }
-reqwest = { version = "=0.13.5", default-features = false, features = [
+reqwest = { version = "=0.13.6", default-features = false, features = [
   "brotli",
   "gzip",
   "http2",

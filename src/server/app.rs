@@ -495,6 +495,7 @@ pub mod tests {
             self,
             tests::{serve, serve_then_stall},
         },
+        ipdb::tests::cache,
         proxy::{CheckedProxy, Proxy, ProxyType},
         raw_config::{Mode, RawConfig, SourceConfig},
         server::{filter::Filter, history::History},
@@ -716,6 +717,7 @@ pub mod tests {
         if is_container().await {
             return;
         }
+        let _cache = cache::take().await;
         let directory = temp_directory("server-restart");
         let (proxy, _) = serve(vec![EXIT_IP_REPLY, EXIT_IP_REPLY]).await;
         let source = directory.join("source.txt");

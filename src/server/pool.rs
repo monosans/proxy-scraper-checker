@@ -198,6 +198,10 @@ impl ProxyRecord for PooledProxy {
                 .unwrap_or(Duration::MAX),
         )
     }
+
+    fn reliability(&self) -> Option<f64> {
+        Some(self.reliability)
+    }
 }
 
 #[derive(Default)]

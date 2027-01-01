@@ -29,6 +29,8 @@ pub trait ProxyRecord: Send + Sync + 'static {
     fn exit_ip(&self) -> Option<Ipv4Addr>;
     /// What `sort_by_speed` goes by.
     fn expected_time(&self) -> Option<Duration>;
+    /// Known once it was checked many times, which only the server does.
+    fn reliability(&self) -> Option<f64>;
 }
 
 impl ProxyRecord for Proxy {
@@ -45,6 +47,10 @@ impl ProxyRecord for Proxy {
     }
 
     fn expected_time(&self) -> Option<Duration> {
+        None
+    }
+
+    fn reliability(&self) -> Option<f64> {
         None
     }
 }
@@ -64,6 +70,10 @@ impl ProxyRecord for CheckedProxy {
 
     fn expected_time(&self) -> Option<Duration> {
         Some(self.latency)
+    }
+
+    fn reliability(&self) -> Option<f64> {
+        None
     }
 }
 
@@ -122,12 +132,14 @@ where
 /// What the JSON files and the API have on a proxy.
 #[derive(serde::Serialize)]
 pub struct ProxyJson<'a> {
+    url: CompactString,
     protocol: ProxyType,
     username: Option<&'a str>,
     password: Option<&'a str>,
     host: &'a str,
     port: u16,
     timeout: Option<f64>,
+    reliability: Option<f64>,
     exit_ip: Option<Ipv4Addr>,
     asn: Option<maxminddb::geoip2::Asn<'a>>,
     geolocation: Option<maxminddb::geoip2::City<'a>>,
@@ -142,12 +154,14 @@ impl<'a> ProxyJson<'a> {
         let exit_ip = record.exit_ip();
         let exit_ip_addr = exit_ip.map(IpAddr::V4);
         Self {
+            url: proxy.to_compact_string(true),
             protocol: proxy.protocol,
             username: proxy.auth.as_ref().map(|a| a.username.as_str()),
             password: proxy.auth.as_ref().map(|a| a.password.as_str()),
             host: &proxy.host,
             port: proxy.port,
             timeout: record.latency().map(|d| round(d.as_secs_f64())),
+            reliability: record.reliability().map(round),
             exit_ip,
             asn: ip_dbs.asn.as_ref().zip(exit_ip_addr).and_then(|(db, addr)| lookup(db, addr)),
             geolocation: ip_dbs
@@ -163,7 +177,7 @@ impl<'a> ProxyJson<'a> {
     }
 }
 
-pub fn round(number: f64) -> f64 {
+fn round(number: f64) -> f64 {
     (number * 100.0).round() / 100.0_f64
 }
 
@@ -737,9 +751,11 @@ mod tests {
 
         let json = serde_json::to_value(&list).unwrap();
 
+        assert_eq!(json.pointer("/0/url").unwrap(), "http://user:pass@1.1.1.1:80");
         assert_eq!(json.pointer("/0/username").unwrap(), "user");
         assert_eq!(json.pointer("/0/password").unwrap(), "pass");
         assert_eq!(json.pointer("/0/timeout").unwrap(), 1.23_f64);
+        assert!(json.pointer("/0/reliability").unwrap().is_null());
     }
 
     #[test]

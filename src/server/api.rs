@@ -15,7 +15,6 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use compact_str::CompactString;
 use utoipa::OpenApi as _;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -25,11 +24,7 @@ use super::{
     filter::{Filter, parse_countries, parse_max_latency},
     pool::PooledProxy,
 };
-use crate::{
-    ipdb::IpDbs,
-    output::{ProxyJson, round},
-    proxy::ProxyType,
-};
+use crate::{output::ProxyJson, proxy::ProxyType};
 
 #[derive(utoipa::OpenApi)]
 #[openapi(
@@ -45,19 +40,18 @@ use crate::{
 )]
 struct Docs;
 
-/// A proxy that works. Apart from `url` and `reliability`, it's the same as in
-/// `proxies.json`.
-#[expect(dead_code, reason = "only describes `ProxyBody`")]
+/// A proxy that works, the same as in `proxies.json`.
+#[expect(dead_code, reason = "only describes `ProxyJson`")]
 #[derive(utoipa::ToSchema)]
 #[schema(example = json!({
     "url": "socks5://1.2.3.4:1080",
-    "reliability": 0.83_f64,
     "protocol": "socks5",
     "username": null,
     "password": null,
     "host": "1.2.3.4",
     "port": 1080_u16,
     "timeout": 0.42_f64,
+    "reliability": 0.83_f64,
     "exit_ip": "5.6.7.8",
     "asn": {
         "autonomous_system_number": 12345_u16,
@@ -76,8 +70,6 @@ struct Docs;
 struct Proxy {
     /// Ready to paste into a program.
     url: String,
-    /// How likely the next request is to work, from 0 to 1.
-    reliability: f64,
     protocol: ProxyType,
     username: Option<String>,
     password: Option<String>,
@@ -85,6 +77,8 @@ struct Proxy {
     port: u16,
     /// Seconds a whole request takes, on average.
     timeout: f64,
+    /// How likely the next request is to work, from 0 to 1.
+    reliability: f64,
     /// The address sites see.
     #[schema(format = Ipv4)]
     exit_ip: Option<String>,
@@ -146,24 +140,6 @@ struct Location {
     longitude: Option<f64>,
     #[schema(nullable = false)]
     time_zone: Option<String>,
-}
-
-#[derive(serde::Serialize)]
-struct ProxyBody<'a> {
-    url: CompactString,
-    reliability: f64,
-    #[serde(flatten)]
-    record: ProxyJson<'a>,
-}
-
-impl<'a> ProxyBody<'a> {
-    fn new(pooled: &'a PooledProxy, ip_dbs: &'a IpDbs) -> Self {
-        Self {
-            url: pooled.proxy.to_compact_string(true),
-            reliability: round(pooled.reliability),
-            record: ProxyJson::new(pooled, ip_dbs),
-        }
-    }
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -283,7 +259,7 @@ async fn get_proxy(
     filter: Filter,
 ) -> Result<Response, ApiError> {
     let pooled = next(&server, &filter)?;
-    Ok(Json(ProxyBody::new(&pooled, &server.pool.ip_dbs())).into_response())
+    Ok(Json(ProxyJson::new(&pooled, &server.pool.ip_dbs())).into_response())
 }
 
 /// Get all proxies, the best first.
@@ -295,7 +271,7 @@ async fn get_proxies(
 ) -> Result<Response, ApiError> {
     let proxies = list(&server, &filter)?;
     let ip_dbs = server.pool.ip_dbs();
-    let body: Vec<_> = proxies.iter().map(|pooled| ProxyBody::new(pooled, &ip_dbs)).collect();
+    let body: Vec<_> = proxies.iter().map(|pooled| ProxyJson::new(pooled, &ip_dbs)).collect();
     Ok(Json(body).into_response())
 }
 
@@ -519,13 +495,13 @@ mod tests {
             first,
             json!({
                 "url": "http://192.0.2.1:80",
-                "reliability": 0.5_f64,
                 "protocol": "http",
                 "username": null,
                 "password": null,
                 "host": "192.0.2.1",
                 "port": 80_u16,
                 "timeout": 0.1_f64,
+                "reliability": 0.5_f64,
                 "exit_ip": null,
                 "asn": null,
                 "geolocation": null,

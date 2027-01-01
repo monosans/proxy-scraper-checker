@@ -69,11 +69,23 @@ if ((status > 128)); then
   wait "$!" || status=$?
 fi
 
+# Pulls from the emulator break off now and then. adb says why on stdout.
+pull() {
+  local log
+  for _ in 1 2 3 4 5; do
+    log="$(adb pull "$1" "$2" 2>&1)" && return
+    echo "${log}" >&2
+    sleep 2
+    adb wait-for-device
+  done
+  return 1
+}
+
 profiles="$(dirname "${LLVM_PROFILE_FILE}")"
 mkdir -p "${profiles}"
-adb pull "${dev}/profiles/." "${profiles}" > /dev/null
+pull "${dev}/profiles/." "${profiles}"
 if adb shell test -d "${dev}/out"; then
   mkdir -p out
-  adb pull "${dev}/out/." out > /dev/null
+  pull "${dev}/out/." out
 fi
 exit "${status}"

@@ -20,7 +20,11 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "tui")]
 use super::filter::Filter;
-use super::{gateway, history::History, pool::Pool};
+use super::{
+    gateway,
+    history::{self, History},
+    pool::Pool,
+};
 use crate::{
     checker::{check_each, resolve_check_url},
     config::{Config, ServerConfig},
@@ -196,9 +200,17 @@ impl Server {
 
         let mut proxies = collected?;
         self.leave_due(&mut proxies);
-        self.check(proxies, token).await?;
+        self.check(proxies, token.clone()).await?;
+        if token.is_cancelled() {
+            // What wasn't checked counts as failed.
+            return Ok(());
+        }
         if self.pool.is_offline() || self.pool.len() == 0 {
             self.history.lock().clear();
+        }
+        let history = self.history.lock().to_json()?;
+        if let Err(e) = history::save(history).await {
+            tracing::warn!("failed to save which proxies kept failing: {}", pretty_error(&e));
         }
         Ok(())
     }
@@ -426,6 +438,7 @@ pub async fn run(
         );
     }
 
+    let history = parking_lot::Mutex::new(History::load(&config.checking).await);
     let server = Arc::new(Server {
         config,
         settings,
@@ -433,7 +446,7 @@ pub async fn run(
         instance: fastrand::u64(..),
         last_update: parking_lot::Mutex::default(),
         updated: Notify::new(),
-        history: parking_lot::Mutex::default(),
+        history,
         requests: AtomicUsize::default(),
         failed_requests: AtomicUsize::default(),
         #[cfg(feature = "tui")]
@@ -482,9 +495,10 @@ pub mod tests {
             self,
             tests::{serve, serve_then_stall},
         },
+        ipdb::tests::cache,
         proxy::{CheckedProxy, Proxy, ProxyType},
         raw_config::{Mode, RawConfig, SourceConfig},
-        server::filter::Filter,
+        server::{filter::Filter, history::History},
         utils::is_container,
     };
 
@@ -534,6 +548,7 @@ pub mod tests {
             edit(raw);
         })
         .await;
+        let history = parking_lot::Mutex::new(History::new(&config.checking));
         Arc::new(Server {
             settings: config.server.clone().unwrap(),
             config: Arc::new(config),
@@ -541,7 +556,7 @@ pub mod tests {
             instance: fastrand::u64(..),
             last_update: parking_lot::Mutex::default(),
             updated: Notify::new(),
-            history: parking_lot::Mutex::default(),
+            history,
             requests: AtomicUsize::default(),
             failed_requests: AtomicUsize::default(),
             #[cfg(feature = "tui")]
@@ -702,6 +717,7 @@ pub mod tests {
         if is_container().await {
             return;
         }
+        let _cache = cache::take().await;
         let directory = temp_directory("server-restart");
         let (proxy, _) = serve(vec![EXIT_IP_REPLY, EXIT_IP_REPLY]).await;
         let source = directory.join("source.txt");

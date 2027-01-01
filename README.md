@@ -502,7 +502,7 @@ The JSON has the same fields as [`proxies.json`](#output), network owner and loc
 
 - Every proxy is checked again every 30 seconds to 5 minutes, less often the longer it keeps working. The ones that keep failing are dropped.
 - The sources are read again every hour, or sooner when half of the proxies are gone.
-- Most proxies in public lists never work. One that failed three times in a row is only checked about every sixth time from then on, unless it worked within the last day. That saves about two thirds of the checks.
+- Most proxies in public lists never work. One that failed three times in a row is only checked about every sixth time from then on, unless it worked within the last day. That saves about three quarters of the checks, and a restart doesn't forget it.
 - The fastest and most reliable half of the proxies takes turns.
 - New ASN and geolocation databases are downloaded along with the sources. Every proxy then gets its network owner and location from them.
 

@@ -501,7 +501,7 @@ jobs:
           prepare: pkg install -y bash python3
           run: bash .github/scripts/pgo_train.sh ./pgo-exe
       - if: ${{ matrix.pgo-vm == 'netbsd' }}
-        uses: vmactions/netbsd-vm@95591e4c694c9b657f0e8ecb0497b3b9043d6259 # v1.5.4
+        uses: vmactions/netbsd-vm@21339cf88be0feed8dbf0021713e38f0af80efb0 # v1.5.5
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
         with:

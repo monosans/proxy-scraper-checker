@@ -546,6 +546,16 @@ mod tests {
         assert!(!token.is_cancelled());
     }
 
+    #[test]
+    fn k_scrolls_up_and_j_down_in_either_layout() {
+        let token = CancellationToken::new();
+        for (key, up) in [('k', true), ('\u{43b}', true), ('j', false), ('\u{43e}', false)] {
+            let mut state = State::default();
+            apply(&mut state, &token, press(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(state.scrolled, up, "{key}");
+        }
+    }
+
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Crossterm(CrosstermEvent::Key(KeyEvent::new(code, modifiers)))
     }

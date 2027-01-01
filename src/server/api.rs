@@ -251,7 +251,7 @@ fn list(server: &Server, filter: &Filter) -> Result<Vec<PooledProxy>, ApiError> 
 
 /// Get the next proxy.
 ///
-/// A different one every time: the better half of the proxies takes turns.
+/// A different one every time: the best quarter of the proxies takes turns.
 #[utoipa::path(get, path = "/proxy", tag = "JSON", params(FilterQuery),
     responses((status = 200, body = Proxy), ApiError))]
 async fn get_proxy(
@@ -446,7 +446,10 @@ mod tests {
     use crate::{
         ipdb::{DbType, IpDbs, tests::cache},
         proxy::{CheckedProxy, Proxy, ProxyAuth, ProxyType},
-        server::app::tests::{empty_server, server_with},
+        server::{
+            app::tests::{empty_server, server_with},
+            pool::NEW_PROXY_RELIABILITY,
+        },
     };
 
     fn proxies() -> Vec<Proxy> {
@@ -501,7 +504,7 @@ mod tests {
                 "host": "192.0.2.1",
                 "port": 80_u16,
                 "timeout": 0.1_f64,
-                "reliability": 0.5_f64,
+                "reliability": NEW_PROXY_RELIABILITY,
                 "exit_ip": null,
                 "asn": null,
                 "geolocation": null,

@@ -64,7 +64,7 @@ use crate::{
     utils::pretty_error,
 };
 
-// With the better half of the pool to choose from, this many failures in a row
+// With the best quarter of the pool to choose from, this many failures in a row
 // mean that the site is the problem.
 const MAX_ATTEMPTS: usize = 8;
 const MAX_ATTEMPTS_AT_ONCE: usize = 3;
@@ -862,6 +862,7 @@ mod tests {
                 tests::{http_proxy, server_with, socks4_proxy},
             },
             filter::Filter,
+            pool::NEW_PROXY_RELIABILITY,
         },
         utils::tests::capture_logs,
     };
@@ -993,8 +994,11 @@ mod tests {
         assert!(requests.iter().all(|requests| requests.lock().len() == 1));
         let reliabilities = reliabilities(&server, &ports);
         let (last, failed) = reliabilities.split_last().unwrap();
-        assert!(*last > 0.5_f64, "{reliabilities:?}");
-        assert!(failed.iter().all(|&reliability| reliability < 0.5_f64), "{reliabilities:?}");
+        assert!(*last > NEW_PROXY_RELIABILITY, "{reliabilities:?}");
+        assert!(
+            failed.iter().all(|&reliability| reliability < NEW_PROXY_RELIABILITY),
+            "{reliabilities:?}"
+        );
     }
 
     #[tokio::test]
@@ -1008,7 +1012,7 @@ mod tests {
 
         assert!(answer.ends_with("fast"), "{answer}");
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(reliabilities(&server, &[slow.port()]), [0.5_f64]);
+        assert_eq!(reliabilities(&server, &[slow.port()]), [NEW_PROXY_RELIABILITY]);
     }
 
     #[tokio::test]
@@ -1064,7 +1068,7 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
         assert!(answer.ends_with("closed"), "{answer}");
         // Whose fault it was is for the checks to find out, and right away.
-        assert_eq!(reliabilities(&server, &ports), [0.5_f64, 0.5_f64]);
+        assert_eq!(reliabilities(&server, &ports), [NEW_PROXY_RELIABILITY; 2]);
         assert_eq!(server.pool.take_due(10).len(), 2);
     }
 
@@ -1344,8 +1348,8 @@ mod tests {
         assert_eq!(*requests.get(1).unwrap(), format!("{CLIENT_HELLO:?}"));
         assert_eq!(*requests.get(2).unwrap(), format!("{:?}", b"early data"));
         drop(requests);
-        assert!(reliabilities(&server, &[ports[0]]) < [0.5_f64].into());
-        assert!(reliabilities(&server, &[ports[1]]) > [0.5_f64].into());
+        assert!(reliabilities(&server, &[ports[0]]) < [NEW_PROXY_RELIABILITY].into());
+        assert!(reliabilities(&server, &[ports[1]]) > [NEW_PROXY_RELIABILITY].into());
     }
 
     #[tokio::test]

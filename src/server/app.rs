@@ -359,12 +359,13 @@ impl Server {
                 () = self.updated.notified() => {}
                 () = tokio::time::sleep(SAVE_INTERVAL) => {}
             }
-            if self.is_starting() || self.pool.is_offline() {
-                continue;
-            }
-            if let Err(e) = self.save().await {
+            if !self.is_starting()
+                && !self.pool.is_offline()
+                && let Err(e) = self.save().await
+            {
                 tracing::error!("Failed to save the proxies: {}", pretty_error(&e));
             }
+            crate::release_free_memory();
         }
     }
 

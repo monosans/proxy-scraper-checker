@@ -1,7 +1,12 @@
 allow-comparison-to-zero = false
+allow-large-stack-frames-in-tests = false
 allow-mixed-uninlined-format-args = false
 allow-unwrap-in-tests = true
 avoid-breaking-exported-api = false
+enable-raw-pointer-heuristic-for-send = false
 enforce-iter-loop-reborrow = true
 lint-commented-code = true
+matches-for-let-else = "AllTypes"
+pub-underscore-fields-behavior = "AllPubFields"
 upper-case-acronyms-aggressive = true
+warn-unsafe-macro-metavars-in-private-macros = true

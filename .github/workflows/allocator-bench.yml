@@ -10,11 +10,12 @@ on:
         default: "1"
       workloads:
         description: >-
-          Space-separated subset of "check scrape tls live". Only tls and live
-          complete a TLS handshake, so only they exercise aws-lc-sys and can
-          tell the override features apart from a no-op. live is the closest
-          to a real run: working proxies checked over verified TLS.
-        default: check scrape tls live
+          Space-separated subset of "check scrape tls live server". Only the
+          last three complete a TLS handshake, so only they exercise aws-lc-sys
+          and can tell the override features apart from a no-op. live is the
+          closest to a real run: working proxies checked over verified TLS.
+          server is the server mode under load and at rest after it.
+        default: check scrape tls live server
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -57,7 +58,7 @@ jobs:
       WARMUPS: ${{ inputs.warmups }}
       RUN_ID: ${{ github.run_id }}
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.11.2
+      CARGO_PORTABLE_VERSION: 0.11.5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

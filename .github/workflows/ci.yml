@@ -33,7 +33,7 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
       # renovate: datasource=github-releases depName=messense/cargo-portable extractVersion=^v(?<version>.+)$
-      CARGO_PORTABLE_VERSION: 0.11.2
+      CARGO_PORTABLE_VERSION: 0.11.5
       # Links Android with cargo-portable's own sysroot and Clang, not the NDK's.
       CARGO_PORTABLE_ANDROID_BACKEND: portable
       # aws-lc-sys's own build adds the little-endian assembly to big-endian ppc64
@@ -392,7 +392,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/install_cargo_portable.sh
       - if: ${{ matrix.mold }}
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: mold
           fallback: none
@@ -488,7 +488,7 @@ jobs:
           cp "target/${RUST_TARGET}/release/${EXECUTABLE}" pgo-exe
           mv target "${RUNNER_TEMP}/target"
       - if: ${{ matrix.pgo-vm == 'freebsd' }}
-        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
         with:
@@ -498,7 +498,7 @@ jobs:
           prepare: pkg install -y bash python3
           run: bash .github/scripts/pgo_train.sh ./pgo-exe
       - if: ${{ matrix.pgo-vm == 'netbsd' }}
-        uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
+        uses: vmactions/netbsd-vm@21339cf88be0feed8dbf0021713e38f0af80efb0 # v1.5.5
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
         with:
@@ -511,7 +511,7 @@ jobs:
           run: PYTHON=python3.13 bash .github/scripts/pgo_train.sh ./pgo-exe
       # GNU seq is in /usr/gnu/bin on illumos and Solaris.
       - if: ${{ matrix.pgo-vm == 'omnios' }}
-        uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        uses: vmactions/omnios-vm@1995d6b3842e005f2cfde74b9c49d44139fc21cb # v1.3.9
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
         with:
@@ -519,7 +519,7 @@ jobs:
           envs: LLVM_PROFILE_FILE
           run: PATH="/usr/gnu/bin:${PATH}" bash .github/scripts/pgo_train.sh ./pgo-exe
       - if: ${{ matrix.pgo-vm == 'solaris' }}
-        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1.4.2
+        uses: vmactions/solaris-vm@0789af046d9216799cc19b0e364ca8a2271ed532 # v1.4.3
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/pgo/%p-%m.profraw
         with:
@@ -890,7 +890,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install beta --profile minimal --no-self-update
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-about
           fallback: none

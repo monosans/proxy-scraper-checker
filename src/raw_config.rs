@@ -5,12 +5,19 @@ use std::{
     time::Duration,
 };
 
-use color_eyre::eyre::WrapErr as _;
+use color_eyre::eyre::{WrapErr as _, eyre};
 use serde::Deserialize as _;
 
-use crate::config::{JsonOutputConfig, Source, TxtOutputConfig};
+use crate::{
+    config::{JsonOutputConfig, ServerConfig, Source, TxtOutputConfig},
+    server::filter::Country,
+};
 
 const CONFIG_ENV: &str = "PROXY_SCRAPER_CHECKER_CONFIG";
+// compose.yaml sets these two, so that its `server` service needs no changes
+// to the config.
+const MODE_ENV: &str = "PROXY_SCRAPER_CHECKER_MODE";
+const HOST_ENV: &str = "PROXY_SCRAPER_CHECKER_HOST";
 
 fn validate_timeout<'de, D>(deserializer: D) -> Result<Duration, D::Error>
 where
@@ -57,6 +64,16 @@ where
     D: serde::Deserializer<'de>,
 {
     validate_url(deserializer, &["http", "https"])
+}
+
+pub fn deserialize_countries<'de, D>(deserializer: D) -> Result<Vec<Country>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<compact_str::CompactString>::deserialize(deserializer)?
+        .iter()
+        .map(|code| code.parse().map_err(serde::de::Error::custom))
+        .collect()
 }
 
 #[derive(serde::Deserialize)]
@@ -117,8 +134,21 @@ pub struct OutputConfig {
     pub json: JsonOutputConfig,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Once,
+    Server,
+}
+
 #[derive(serde::Deserialize)]
 pub struct RawConfig {
+    // Configs written before there was a server have neither of the two.
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub server: ServerConfig,
     pub debug: bool,
     pub scraping: ScrapingConfig,
     pub checking: CheckingConfig,
@@ -129,21 +159,44 @@ pub fn get_config_path() -> PathBuf {
     env::var_os(CONFIG_ENV).map_or_else(|| PathBuf::from("config.toml"), PathBuf::from)
 }
 
+fn apply_environment(
+    raw_config: &mut RawConfig,
+    variable: impl Fn(&str) -> Option<String>,
+) -> crate::Result<()> {
+    if let Some(mode) = variable(MODE_ENV) {
+        raw_config.mode = match mode.as_str() {
+            "once" => Mode::Once,
+            "server" => Mode::Server,
+            _ => return Err(eyre!("{MODE_ENV} must be 'once' or 'server', not '{mode}'")),
+        };
+    }
+    if let Some(host) = variable(HOST_ENV) {
+        raw_config.server.host =
+            host.parse().wrap_err_with(|| format!("{HOST_ENV} must be an IP, not '{host}'"))?;
+    }
+    Ok(())
+}
+
 pub async fn read_config(path: &Path) -> crate::Result<RawConfig> {
     let raw_config = tokio::fs::read_to_string(path).await.wrap_err_with(move || {
         compact_str::format_compact!("failed to read file to string: {}", path.display())
     })?;
-    toml::from_str(&raw_config).wrap_err_with(move || {
+    let mut raw_config = toml::from_str(&raw_config).wrap_err_with(move || {
         compact_str::format_compact!("failed to parse TOML config file: {}", path.display())
-    })
+    })?;
+    apply_environment(&mut raw_config, |name| env::var(name).ok().filter(|v| !v.is_empty()))?;
+    Ok(raw_config)
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::{CONFIG_ENV, RawConfig, SourceConfig, get_config_path, read_config};
-    use crate::config::{Source, tests::temp_directory};
+    use super::{
+        CONFIG_ENV, HOST_ENV, MODE_ENV, Mode, RawConfig, SourceConfig, apply_environment,
+        get_config_path, read_config,
+    };
+    use crate::config::{ServerConfig, Source, tests::temp_directory};
 
     const SHIPPED_CONFIG: &str = include_str!("../config.toml");
 
@@ -161,6 +214,57 @@ mod tests {
         let config: RawConfig = toml::from_str(SHIPPED_CONFIG).unwrap();
         assert_eq!(config.scraping.timeout, Duration::from_secs(10));
         assert!(config.checking.check_url.is_some());
+    }
+
+    #[test]
+    fn a_config_from_before_the_server_still_works() {
+        let (before, rest) = SHIPPED_CONFIG.split_once("\n[server]").unwrap();
+        let (_, after) = rest.split_once("\n[checking]").unwrap();
+        let old = format!("{}\n[checking]{after}", before.replace("mode = \"once\"", ""));
+        assert!(!old.contains("\nmode = "));
+
+        let old: RawConfig = toml::from_str(&old).unwrap();
+
+        let shipped: RawConfig = toml::from_str(SHIPPED_CONFIG).unwrap();
+        assert!(old.mode == Mode::Once && shipped.mode == Mode::Once);
+        assert_eq!(old.server, ServerConfig::default());
+        assert_eq!(shipped.server, ServerConfig::default());
+    }
+
+    #[test]
+    fn a_server_on_any_free_port_is_an_error() {
+        let config = SHIPPED_CONFIG.replace("port = 8833", "port = 0");
+        assert!(toml::from_str::<RawConfig>(&config).is_err());
+    }
+
+    #[test]
+    fn a_mistyped_server_option_is_an_error() {
+        let config = SHIPPED_CONFIG.replace("proxy_countries", "proxy_contries");
+        assert!(toml::from_str::<RawConfig>(&config).is_err());
+    }
+
+    #[test]
+    fn the_environment_overrides_the_mode_and_the_host() {
+        let mut config: RawConfig = toml::from_str(SHIPPED_CONFIG).unwrap();
+        apply_environment(&mut config, |_| None).unwrap();
+        assert!(config.mode == Mode::Once);
+
+        apply_environment(&mut config, |name| {
+            [(MODE_ENV, "server"), (HOST_ENV, "0.0.0.0")]
+                .into_iter()
+                .find_map(|(known, value)| (known == name).then(|| value.to_owned()))
+        })
+        .unwrap();
+        assert!(config.mode == Mode::Server);
+        assert!(config.server.host.is_unspecified());
+
+        for wrong in [MODE_ENV, HOST_ENV] {
+            let error = apply_environment(&mut config, |name| {
+                (name == wrong).then(|| String::from("sever"))
+            })
+            .unwrap_err();
+            assert!(error.to_string().starts_with(wrong), "{error}");
+        }
     }
 
     #[test]

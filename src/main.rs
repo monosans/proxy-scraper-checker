@@ -12,6 +12,7 @@ mod parsers;
 mod proxy;
 mod raw_config;
 mod scraper;
+mod server;
 #[cfg(feature = "tui")]
 mod tui;
 mod utils;
@@ -208,9 +209,7 @@ where
     T: output::ProxyRecord,
 {
     if proxies.is_empty() {
-        let summary = compact_str::CompactString::const_new(
-            "No proxies to save - previous results left untouched",
-        );
+        let summary = compact_str::CompactString::const_new(output::NOTHING_TO_SAVE);
         tracing::warn!("{summary}");
         return Ok(summary);
     }
@@ -234,11 +233,13 @@ where
     Ok(summary)
 }
 
-async fn main_task(
+// Everything the sources have, with the IP databases brought up to date on the
+// way.
+async fn collect(
     config: Arc<config::Config>,
     token: tokio_util::sync::CancellationToken,
     #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<event::Event>,
-) -> Result<compact_str::CompactString> {
+) -> Result<Vec<proxy::Proxy>> {
     let http_client = http::create_reqwest_client(&config).await?;
 
     // The databases download while scraping rather than while checking, so
@@ -253,15 +254,28 @@ async fn main_task(
             tx.clone(),
         ),
         scraper::scrape_all(
-            Arc::clone(&config),
+            config,
             http_client,
-            token.clone(),
+            token,
             #[cfg(feature = "tui")]
-            tx.clone(),
+            tx,
         ),
     );
+    scraped
+}
 
-    let scraped = scraped?;
+async fn main_task(
+    config: Arc<config::Config>,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<event::Event>,
+) -> Result<compact_str::CompactString> {
+    let scraped = collect(
+        Arc::clone(&config),
+        token.clone(),
+        #[cfg(feature = "tui")]
+        tx.clone(),
+    )
+    .await?;
     let found = output::count_by_protocol(&scraped);
 
     let summary = if let Some(check_url) = config.checking.check_url.clone() {
@@ -300,6 +314,33 @@ async fn main_task(
     #[cfg(feature = "tui")]
     drop(tx.send(event::Event::App(event::AppEvent::Done)));
 
+    Ok(summary)
+}
+
+async fn run(
+    config: Arc<config::Config>,
+    token: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "tui")] tx: tokio::sync::mpsc::UnboundedSender<event::Event>,
+) -> Result<compact_str::CompactString> {
+    if config.server.is_none() {
+        return main_task(
+            config,
+            token,
+            #[cfg(feature = "tui")]
+            tx,
+        )
+        .await;
+    }
+    let summary = server::app::run(
+        config,
+        token,
+        #[cfg(feature = "tui")]
+        tx.clone(),
+    )
+    .await?;
+    // It only ends when asked to, so there is nothing left to look at.
+    #[cfg(feature = "tui")]
+    drop(tx.send(event::Event::App(event::AppEvent::Quit)));
     Ok(summary)
 }
 
@@ -378,11 +419,16 @@ fn watch_signals(
 
     #[cfg(windows)]
     {
-        use tokio::signal::windows::{ctrl_c, ctrl_close};
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 
         stop_on_signal(
             "Ctrl-C",
             ctrl_c().map(async move |mut signal| signal.recv().await.map(move |()| signal)),
+            stop.clone(),
+        );
+        stop_on_signal(
+            "Ctrl-Break",
+            ctrl_break().map(async move |mut signal| signal.recv().await.map(move |()| signal)),
             stop.clone(),
         );
         stop_on_signal(
@@ -445,7 +491,7 @@ async fn run_with_tui(
     #[cfg(any(unix, windows))]
     watch_signals(&token, &tx);
 
-    let run = main_task(Arc::clone(&config), token.clone(), tx.clone());
+    let run = run(Arc::clone(&config), token.clone(), tx.clone());
     let quit = tx.clone();
     let tui_token = token.clone();
     let tui = async move {
@@ -494,7 +540,7 @@ async fn run_without_tui(
         &tx,
     );
 
-    main_task(
+    run(
         config,
         token,
         #[cfg(feature = "tui")]

@@ -5,7 +5,6 @@
 
 use std::{mem::ManuallyDrop, sync::Arc, time::Duration};
 
-use compact_str::CompactString;
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyModifiers};
 use futures::StreamExt as _;
 use tui_logger::{TuiWidgetEvent, TuiWidgetState};
@@ -13,7 +12,7 @@ use tui_logger::{TuiWidgetEvent, TuiWidgetState};
 use super::view;
 use crate::{
     config::Config,
-    event::{AppEvent, Event, Stage},
+    event::{AppEvent, Event, FastProxy, ServerStatus, Stage},
     ipdb,
     proxy::{PerProxyType, ProxyType},
 };
@@ -89,27 +88,24 @@ impl ProtocolProgress {
     }
 }
 
-#[derive(Clone)]
-pub struct FastProxy {
-    pub protocol: ProxyType,
-    pub address: CompactString,
-    pub latency: Duration,
-}
-
 #[derive(Default)]
 pub struct State {
     pub mode: Mode,
     pub stage: Stage,
     pub stopped: bool,
     pub input_lost: bool,
+    pub scrolled: bool,
     pub saved: Option<usize>,
     pub ticks: u64,
     pub checking_since: u64,
     pub proxies_checked: usize,
+    // Not by checking them, so the speed leaves these out.
+    pub passed_over: usize,
     pub fastest: Vec<FastProxy>,
     pub asn_db: DbProgress,
     pub geo_db: DbProgress,
     pub protocols: PerProxyType<ProtocolProgress>,
+    pub server: ServerStatus,
 }
 
 impl State {
@@ -125,6 +121,17 @@ impl State {
             return;
         }
         self.ticks = self.ticks.saturating_add(1);
+    }
+
+    const fn count_checked(&mut self, proxy_type: ProxyType) {
+        let checked = &mut self.protocols.get_mut(proxy_type).proxies_checked;
+        *checked = checked.saturating_add(1);
+        self.proxies_checked = self.proxies_checked.saturating_add(1);
+    }
+
+    const fn count_working(&mut self, proxy_type: ProxyType) {
+        let working = &mut self.protocols.get_mut(proxy_type).proxies_working;
+        *working = working.saturating_add(1);
     }
 
     fn rank(&mut self, proxy: FastProxy) {
@@ -146,8 +153,13 @@ impl State {
         (self.stage == Stage::Checking && ticks >= MIN_TICKS_FOR_SPEED).then_some(ticks)
     }
 
+    const fn checks_done(&self) -> u64 {
+        self.proxies_checked.saturating_sub(self.passed_over) as u64
+    }
+
     pub fn checks_per_second(&self) -> Option<usize> {
-        let speed = (self.proxies_checked as u64)
+        let speed = self
+            .checks_done()
             .saturating_mul(TICKS_PER_SECOND)
             .checked_div(self.checking_ticks()?)?;
         usize::try_from(speed).ok().filter(|&speed| speed != 0)
@@ -164,7 +176,7 @@ impl State {
             .map(move |protocol| self.protocols.get(protocol).proxies_total)
             .sum();
         let left = total.saturating_sub(self.proxies_checked) as u64;
-        let checked_ticks = (self.proxies_checked as u64).saturating_mul(TICKS_PER_SECOND);
+        let checked_ticks = self.checks_done().saturating_mul(TICKS_PER_SECOND);
         (checked_ticks != 0).then(move || left.saturating_mul(ticks).div_ceil(checked_ticks))
     }
 }
@@ -181,7 +193,7 @@ pub async fn run(
     let mut terminal = ManuallyDrop::new(terminal);
 
     tokio::spawn(tick_event_listener(tx.clone()));
-    tokio::spawn(crossterm_event_listener(tx));
+    tokio::spawn(crossterm_event_listener(tx, config.server.is_some()));
 
     let mut app_state = State::default();
     let logger_state = TuiWidgetState::default();
@@ -226,7 +238,7 @@ async fn tick_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>) {
     }
 }
 
-async fn crossterm_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>) {
+async fn crossterm_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>, is_server: bool) {
     let mut reader = crossterm::event::EventStream::new();
     let mut consecutive_errors: u8 = 0;
 
@@ -258,11 +270,30 @@ async fn crossterm_event_listener(tx: tokio::sync::mpsc::UnboundedSender<Event>)
     }
     drop(reader);
 
-    tracing::warn!(
-        "Terminal input was lost, so the hotkeys no longer work. The program will exit when the \
-         run finishes."
-    );
+    if is_server {
+        tracing::warn!("Terminal input was lost, so the hotkeys no longer work.");
+    } else {
+        tracing::warn!(
+            "Terminal input was lost, so the hotkeys no longer work. The program will exit when \
+             the run finishes."
+        );
+    }
     drop(tx.send(Event::App(AppEvent::InputLost)));
+}
+
+// With a Cyrillic layout on, a key comes as the Cyrillic letter it has there, even
+// together with Ctrl. This is the Latin letter on the same key.
+fn latin(code: KeyCode) -> KeyCode {
+    let KeyCode::Char(letter) = code else {
+        return code;
+    };
+    KeyCode::Char(match letter.to_lowercase().next().unwrap_or(letter) {
+        '\u{439}' => 'q',
+        '\u{441}' => 'c',
+        '\u{43b}' => 'k',
+        '\u{43e}' => 'j',
+        other => other,
+    })
 }
 
 fn handle_key(
@@ -272,13 +303,13 @@ fn handle_key(
     logger_state: &TuiWidgetState,
 ) -> bool {
     let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
-    match key_event.code {
-        KeyCode::Char('c' | 'C') if ctrl => {
+    match latin(key_event.code) {
+        KeyCode::Char('c') if ctrl => {
             state.mode = Mode::Quit;
             token.cancel();
             true
         }
-        KeyCode::Esc | KeyCode::Char('q' | 'Q') if !ctrl => {
+        KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
             // Everything is checked by the time saving starts.
             state.stopped |= matches!(state.mode, Mode::Running) && state.stage != Stage::Saving;
             state.mode = state.mode.next();
@@ -286,6 +317,7 @@ fn handle_key(
             true
         }
         KeyCode::Up | KeyCode::PageUp | KeyCode::Char('k') => {
+            state.scrolled = true;
             logger_state.transition(TuiWidgetEvent::PrevPageKey);
             true
         }
@@ -294,6 +326,7 @@ fn handle_key(
             true
         }
         KeyCode::End => {
+            state.scrolled = false;
             logger_state.transition(TuiWidgetEvent::EscapeKey);
             true
         }
@@ -306,8 +339,19 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
     match app_event {
         AppEvent::Stage(next) => {
             state.stage = next;
-            if next == Stage::Checking {
-                state.checking_since = state.ticks;
+            match next {
+                // The server goes through the sources over and over.
+                Stage::Scraping => {
+                    state.protocols = PerProxyType::default();
+                    state.asn_db = DbProgress::default();
+                    state.geo_db = DbProgress::default();
+                    state.proxies_checked = 0;
+                }
+                Stage::Checking => {
+                    state.checking_since = state.ticks;
+                    state.passed_over = state.proxies_checked;
+                }
+                Stage::Saving | Stage::Waiting => {}
             }
             redraw_now = true;
         }
@@ -336,15 +380,17 @@ fn handle_app_event(app_event: AppEvent, state: &mut State) -> bool {
             *total = (*total).max(amount);
         }
         AppEvent::ProxyChecked(proxy_type) => {
-            let checked = &mut state.protocols.get_mut(proxy_type).proxies_checked;
-            *checked = checked.saturating_add(1);
-            state.proxies_checked = state.proxies_checked.saturating_add(1);
+            state.count_checked(proxy_type);
         }
-        AppEvent::ProxyWorking { protocol, address, latency } => {
-            let working = &mut state.protocols.get_mut(protocol).proxies_working;
-            *working = working.saturating_add(1);
-            state.rank(FastProxy { protocol, address, latency });
+        AppEvent::ProxyKept(proxy_type) => {
+            state.count_checked(proxy_type);
+            state.count_working(proxy_type);
         }
+        AppEvent::ProxyWorking(proxy) => {
+            state.count_working(proxy.protocol);
+            state.rank(proxy);
+        }
+        AppEvent::Server(status) => state.server = *status,
         AppEvent::Saved(amount) => {
             state.saved = Some(amount);
         }
@@ -408,7 +454,7 @@ mod tests {
     };
     use crate::{
         config::tests::test_config,
-        event::{AppEvent, Stage},
+        event::{AppEvent, FastProxy, Stage},
         ipdb::DbType,
         proxy::ProxyType,
     };
@@ -418,11 +464,12 @@ mod tests {
         let mut state = State::default();
         let token = CancellationToken::new();
         let working = |millis| {
-            Event::App(AppEvent::ProxyWorking {
+            Event::App(AppEvent::ProxyWorking(FastProxy {
                 protocol: ProxyType::Http,
                 address: "1.1.1.1:80".into(),
                 latency: Duration::from_millis(millis),
-            })
+                country: None,
+            }))
         };
 
         for millis in 1..=FASTEST_KEPT as u64 {
@@ -481,9 +528,11 @@ mod tests {
             KeyCode::Up,
             KeyCode::PageUp,
             KeyCode::Char('k'),
+            KeyCode::Char('\u{43b}'),
             KeyCode::Down,
             KeyCode::PageDown,
             KeyCode::Char('j'),
+            KeyCode::Char('\u{43e}'),
             KeyCode::End,
         ] {
             assert!(redraws(press(code, KeyModifiers::NONE)));
@@ -495,6 +544,16 @@ mod tests {
         assert!(redraws(Event::App(AppEvent::Stage(Stage::Saving))));
         assert!(matches!(state.mode, Mode::Running));
         assert!(!token.is_cancelled());
+    }
+
+    #[test]
+    fn k_scrolls_up_and_j_down_in_either_layout() {
+        let token = CancellationToken::new();
+        for (key, up) in [('k', true), ('\u{43b}', true), ('j', false), ('\u{43e}', false)] {
+            let mut state = State::default();
+            apply(&mut state, &token, press(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(state.scrolled, up, "{key}");
+        }
     }
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -536,16 +595,19 @@ mod tests {
 
     #[test]
     fn ctrl_c_quits_at_once_but_ctrl_q_does_nothing() {
-        let mut state = State::default();
-        let token = CancellationToken::new();
+        // The same keys with a Latin and with a Cyrillic layout.
+        for (q, c) in [('q', 'c'), ('Q', 'C'), ('\u{439}', '\u{441}'), ('\u{419}', '\u{421}')] {
+            let mut state = State::default();
+            let token = CancellationToken::new();
 
-        apply(&mut state, &token, press(KeyCode::Char('q'), KeyModifiers::CONTROL));
-        assert!(matches!(state.mode, Mode::Running));
-        assert!(!token.is_cancelled());
+            apply(&mut state, &token, press(KeyCode::Char(q), KeyModifiers::CONTROL));
+            assert!(matches!(state.mode, Mode::Running), "{q}");
+            assert!(!token.is_cancelled(), "{q}");
 
-        apply(&mut state, &token, press(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(matches!(state.mode, Mode::Quit));
-        assert!(token.is_cancelled());
+            apply(&mut state, &token, press(KeyCode::Char(c), KeyModifiers::CONTROL));
+            assert!(matches!(state.mode, Mode::Quit), "{c}");
+            assert!(token.is_cancelled(), "{c}");
+        }
     }
 
     #[test]
@@ -617,11 +679,12 @@ mod tests {
             apply(
                 &mut state,
                 &token,
-                Event::App(AppEvent::ProxyWorking {
+                Event::App(AppEvent::ProxyWorking(FastProxy {
                     protocol: ProxyType::Http,
                     address: "1.1.1.1:80".into(),
                     latency: Duration::from_millis(millis),
-                }),
+                    country: None,
+                })),
             );
         }
 
@@ -691,5 +754,37 @@ mod tests {
         drop(rx);
 
         ticks.await.unwrap();
+    }
+
+    #[test]
+    fn every_update_of_the_server_starts_its_progress_over() {
+        let mut state = State::default();
+        let token = CancellationToken::new();
+        let checked = || AppEvent::ProxyChecked(ProxyType::Http);
+        for event in [
+            AppEvent::SourcesTotal(ProxyType::Http, 5),
+            checked(),
+            AppEvent::IpDbTotal(DbType::Geo, Some(10)),
+            AppEvent::IpDbFinished(DbType::Geo, false),
+            AppEvent::Stage(Stage::Waiting),
+            AppEvent::Stage(Stage::Scraping),
+            AppEvent::TotalProxies(ProxyType::Http, 100),
+            AppEvent::ProxyKept(ProxyType::Http),
+            AppEvent::ProxyKept(ProxyType::Http),
+            AppEvent::Stage(Stage::Checking),
+        ] {
+            apply(&mut state, &token, Event::App(event));
+        }
+        let http = state.protocols.get(ProxyType::Http);
+        assert_eq!((http.sources_total, http.proxies_total, http.proxies_checked), (0, 100, 2));
+        assert_eq!(http.proxies_working, 2);
+        assert_eq!((state.geo_db.total, state.geo_db.finished_ok), (0, None));
+
+        state.ticks = 20 * TICKS_PER_SECOND;
+        assert_eq!(state.checks_per_second(), None);
+        for _ in 0..40_u8 {
+            apply(&mut state, &token, Event::App(checked()));
+        }
+        assert_eq!(state.checks_per_second(), Some(2));
     }
 }

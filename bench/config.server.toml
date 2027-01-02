@@ -1,0 +1,52 @@
+#:schema ../config-schema.json
+
+# The server workload: config.live.toml with the server on, which
+# bench/server_load.py puts to work.
+
+mode = "server"
+
+debug = false
+
+[output]
+path = "./out"
+sort_by_speed = true
+
+[output.txt]
+enabled = true
+
+[output.json]
+enabled = true
+include_asn = false
+include_geolocation = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 18445
+proxy_countries = []
+
+[checking]
+check_url = "https://127.0.0.1:18444/"
+max_concurrent_checks = 512
+timeout = 120.0
+connect_timeout = 60.0
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36"
+
+[scraping]
+max_proxies_per_source = 100000
+timeout = 120.0
+connect_timeout = 60.0
+proxy = ""
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36"
+
+[scraping.http]
+enabled = true
+urls = ["https://127.0.0.1:18444/proxies.txt"]
+
+[scraping.socks4]
+enabled = true
+urls = []
+
+[scraping.socks5]
+enabled = true
+urls = []

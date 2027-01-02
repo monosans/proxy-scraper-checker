@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use color_eyre::eyre::{OptionExt as _, WrapErr as _, eyre};
 use tokio::io::AsyncWriteExt as _;
@@ -6,6 +6,7 @@ use tokio::io::AsyncWriteExt as _;
 #[cfg(feature = "tui")]
 use crate::event::{AppEvent, Event};
 use crate::{
+    config::Config,
     http::retry_broken_body,
     utils::{is_container, pretty_error},
 };
@@ -13,7 +14,9 @@ use crate::{
 const CACHE_DIRECTORY_NAME: &str = "proxy_scraper_checker";
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-async fn get_cache_path() -> crate::Result<PathBuf> {
+pub type IpDb = maxminddb::Reader<maxminddb::Mmap>;
+
+pub async fn get_cache_path() -> crate::Result<PathBuf> {
     static CACHE: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
 
     Ok(CACHE
@@ -51,7 +54,7 @@ where
     Ok(result?)
 }
 
-async fn open_reader(path: PathBuf) -> crate::Result<maxminddb::Reader<maxminddb::Mmap>> {
+async fn open_reader(path: PathBuf) -> crate::Result<IpDb> {
     tokio::task::spawn_blocking(move || {
         // SAFETY: a mapped file must not change while the reader is alive. This
         // program never writes to a file once it's opened here: a download fills
@@ -141,7 +144,7 @@ impl DbType {
         Ok(())
     }
 
-    pub async fn open_mmap(self) -> crate::Result<maxminddb::Reader<maxminddb::Mmap>> {
+    pub async fn open_mmap(self) -> crate::Result<IpDb> {
         open_reader(self.db_path().await?).await
     }
 
@@ -304,6 +307,39 @@ impl DbType {
     }
 }
 
+/// The databases the config asks for, except those that can't be opened.
+#[derive(Clone, Default)]
+pub struct IpDbs {
+    pub asn: Option<Arc<IpDb>>,
+    pub geo: Option<Arc<IpDb>>,
+}
+
+impl IpDbs {
+    pub async fn open(config: &Config) -> Self {
+        let open = async |db_type: DbType, enabled| {
+            if !enabled {
+                return None;
+            }
+            match db_type.open_mmap().await {
+                Ok(db) => Some(Arc::new(db)),
+                Err(e) => {
+                    tracing::warn!(
+                        "{} data will be missing from the output: {}",
+                        db_type.name(),
+                        pretty_error(&e)
+                    );
+                    None
+                }
+            }
+        };
+        let (asn, geo) = tokio::join!(
+            open(DbType::Asn, config.asn_enabled()),
+            open(DbType::Geo, config.geolocation_enabled()),
+        );
+        Self { asn, geo }
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::{future, io};
@@ -424,6 +460,20 @@ pub mod tests {
                     &text("subdivisions"),
                     &ARRAY_OF_ONE,
                     &names("Bayern", "Bavaria"),
+                ]
+                .concat(),
+            )
+        }
+
+        // Every IPv4 address is in Germany.
+        pub fn country_database() -> Vec<u8> {
+            database_of(
+                &[
+                    [MAP_OF_ONE].as_slice(),
+                    &text("country"),
+                    &[MAP_OF_ONE],
+                    &text("iso_code"),
+                    &text("DE"),
                 ]
                 .concat(),
             )

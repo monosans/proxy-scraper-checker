@@ -14,12 +14,10 @@ use serde::ser::SerializeSeq as _;
 
 use crate::{
     config::Config,
-    ipdb,
+    ipdb::{IpDb, IpDbs},
     proxy::{CheckedProxy, PerProxyType, Proxy, ProxyAuth, ProxyType, ProxyTypeSet},
     utils::{grouped, is_container, keep_both_errors, plural, pretty_error},
 };
-
-type IpDb = maxminddb::Reader<maxminddb::Mmap>;
 
 const WRITE_BUFFER_BYTES: usize = 128 * 1024;
 
@@ -29,6 +27,10 @@ pub trait ProxyRecord: Send + Sync + 'static {
     fn proxy(&self) -> &Proxy;
     fn latency(&self) -> Option<Duration>;
     fn exit_ip(&self) -> Option<Ipv4Addr>;
+    /// What `sort_by_speed` goes by.
+    fn expected_time(&self) -> Option<Duration>;
+    /// Known once it was checked many times, which only the server does.
+    fn reliability(&self) -> Option<f64>;
 }
 
 impl ProxyRecord for Proxy {
@@ -41,6 +43,14 @@ impl ProxyRecord for Proxy {
     }
 
     fn exit_ip(&self) -> Option<Ipv4Addr> {
+        None
+    }
+
+    fn expected_time(&self) -> Option<Duration> {
+        None
+    }
+
+    fn reliability(&self) -> Option<f64> {
         None
     }
 }
@@ -57,16 +67,24 @@ impl ProxyRecord for CheckedProxy {
     fn exit_ip(&self) -> Option<Ipv4Addr> {
         self.exit_ip
     }
+
+    fn expected_time(&self) -> Option<Duration> {
+        Some(self.latency)
+    }
+
+    fn reliability(&self) -> Option<f64> {
+        None
+    }
 }
 
-fn compare_timeout<T>(a: &T, b: &T) -> Ordering
+fn compare_speed<T>(a: &T, b: &T) -> Ordering
 where
     T: ProxyRecord,
 {
     let (a_proxy, b_proxy) = (a.proxy(), b.proxy());
-    a.latency()
+    a.expected_time()
         .unwrap_or(Duration::MAX)
-        .cmp(&b.latency().unwrap_or(Duration::MAX))
+        .cmp(&b.expected_time().unwrap_or(Duration::MAX))
         .then_with(move || a_proxy.protocol.cmp(&b_proxy.protocol))
         .then_with(move || a_proxy.host.cmp(&b_proxy.host))
         .then_with(move || a_proxy.port.cmp(&b_proxy.port))
@@ -111,23 +129,61 @@ where
     }
 }
 
+/// What the JSON files and the API have on a proxy.
 #[derive(serde::Serialize)]
-struct ProxyJson<'a> {
+pub struct ProxyJson<'a> {
+    url: CompactString,
     protocol: ProxyType,
     username: Option<&'a str>,
     password: Option<&'a str>,
     host: &'a str,
     port: u16,
     timeout: Option<f64>,
+    reliability: Option<f64>,
     exit_ip: Option<Ipv4Addr>,
     asn: Option<maxminddb::geoip2::Asn<'a>>,
     geolocation: Option<maxminddb::geoip2::City<'a>>,
 }
 
+impl<'a> ProxyJson<'a> {
+    pub fn new<T>(record: &'a T, ip_dbs: &'a IpDbs) -> Self
+    where
+        T: ProxyRecord,
+    {
+        let proxy = record.proxy();
+        let exit_ip = record.exit_ip();
+        let exit_ip_addr = exit_ip.map(IpAddr::V4);
+        Self {
+            url: proxy.to_compact_string(true),
+            protocol: proxy.protocol,
+            username: proxy.auth.as_ref().map(|a| a.username.as_str()),
+            password: proxy.auth.as_ref().map(|a| a.password.as_str()),
+            host: &proxy.host,
+            port: proxy.port,
+            timeout: record.latency().map(|d| round(d.as_secs_f64())),
+            reliability: record.reliability().map(round),
+            exit_ip,
+            asn: ip_dbs.asn.as_ref().zip(exit_ip_addr).and_then(|(db, addr)| lookup(db, addr)),
+            geolocation: ip_dbs
+                .geo
+                .as_ref()
+                .zip(exit_ip_addr)
+                .and_then(|(db, addr)| lookup::<maxminddb::geoip2::City<'_>>(db, addr))
+                .map(|mut city| {
+                    strip_non_english_names(&mut city);
+                    city
+                }),
+        }
+    }
+}
+
+fn round(number: f64) -> f64 {
+    (number * 100.0).round() / 100.0_f64
+}
+
 struct ProxyListJson<'a, T> {
     proxies: &'a [T],
-    asn_db: Option<&'a IpDb>,
-    geo_db: Option<&'a IpDb>,
+    ip_dbs: &'a IpDbs,
 }
 
 impl<T> serde::Serialize for ProxyListJson<'_, T>
@@ -140,32 +196,7 @@ where
     {
         let mut seq = serializer.serialize_seq(Some(self.proxies.len()))?;
         for record in self.proxies {
-            let proxy = record.proxy();
-            let exit_ip = record.exit_ip();
-            let exit_ip_addr = exit_ip.map(IpAddr::V4);
-
-            let asn = self.asn_db.zip(exit_ip_addr).and_then(|(db, addr)| lookup(db, addr));
-
-            let geolocation = self
-                .geo_db
-                .zip(exit_ip_addr)
-                .and_then(|(db, addr)| lookup::<maxminddb::geoip2::City<'_>>(db, addr))
-                .map(|mut city| {
-                    strip_non_english_names(&mut city);
-                    city
-                });
-
-            seq.serialize_element(&ProxyJson {
-                protocol: proxy.protocol,
-                username: proxy.auth.as_ref().map(|a| a.username.as_str()),
-                password: proxy.auth.as_ref().map(|a| a.password.as_str()),
-                host: &proxy.host,
-                port: proxy.port,
-                timeout: record.latency().map(|d| (d.as_secs_f64() * 100.0).round() / 100.0_f64),
-                exit_ip,
-                asn,
-                geolocation,
-            })?;
+            seq.serialize_element(&ProxyJson::new(record, self.ip_dbs))?;
         }
         seq.end()
     }
@@ -370,23 +401,6 @@ where
     Ok(())
 }
 
-async fn open_ipdb(db_type: ipdb::DbType, enabled: bool) -> Option<Arc<IpDb>> {
-    if !enabled {
-        return None;
-    }
-    match db_type.open_mmap().await {
-        Ok(db) => Some(Arc::new(db)),
-        Err(e) => {
-            tracing::warn!(
-                "{} data will be missing from the output: {}",
-                db_type.name(),
-                pretty_error(&e)
-            );
-            None
-        }
-    }
-}
-
 #[expect(clippy::rc_buffer, reason = "Arc<[T]> would copy every proxy out of the Vec")]
 async fn stage_json<T>(
     proxies: &Arc<Vec<T>>,
@@ -396,22 +410,14 @@ async fn stage_json<T>(
 where
     T: ProxyRecord,
 {
-    let (asn_db, geo_db) = tokio::join!(
-        open_ipdb(ipdb::DbType::Asn, config.asn_enabled()),
-        open_ipdb(ipdb::DbType::Geo, config.geolocation_enabled()),
-    );
+    let ip_dbs = IpDbs::open(config).await;
 
     let tasks = paths.each_ref().map(move |entry| {
         let proxies = Arc::clone(proxies);
-        let asn_db = asn_db.clone();
-        let geo_db = geo_db.clone();
+        let ip_dbs = ip_dbs.clone();
         let (path, pretty) = (entry.0.clone(), entry.1);
         tokio::task::spawn_blocking(move || {
-            let list = ProxyListJson {
-                proxies: &proxies,
-                asn_db: asn_db.as_deref(),
-                geo_db: geo_db.as_deref(),
-            };
+            let list = ProxyListJson { proxies: &proxies, ip_dbs: &ip_dbs };
             stage_json_file(&path, pretty, &list)
         })
     });
@@ -472,7 +478,7 @@ where
     T: ProxyRecord,
 {
     if config.output.sort_by_speed {
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
     } else {
         proxies.sort_by_cached_key(move |record| natural_sort_key(record.proxy()));
     }
@@ -515,15 +521,17 @@ where
     drop(proxies);
 
     // A file held open somewhere must not cost the formats that can be saved.
+    // proxies_pretty.json goes last, so that a program can wait for it to change
+    // and find everything else in place.
     let mut committed = Ok(());
+    if let Some((directory_path, staging_path)) = txt_paths {
+        committed =
+            keep_both_errors(committed, commit_directory(&staging_path, &directory_path).await);
+    }
     if let Some(paths) = json_paths {
         for (path, _) in paths {
             committed = keep_both_errors(committed, commit_file(&tmp_path(&path), &path).await);
         }
-    }
-    if let Some((directory_path, staging_path)) = txt_paths {
-        committed =
-            keep_both_errors(committed, commit_directory(&staging_path, &directory_path).await);
     }
     committed?;
 
@@ -547,6 +555,8 @@ where
     }
     counts
 }
+
+pub const NOTHING_TO_SAVE: &str = "No proxies to save - previous results left untouched";
 
 pub fn summary(
     config: &Config,
@@ -611,12 +621,12 @@ mod tests {
 
     use super::{
         CheckedProxy, Config, Proxy, ProxyAuth, ProxyListJson, ProxyType, WRITE_BUFFER_BYTES,
-        commit_directory, compare_timeout, count_by_protocol, lookup, natural_sort_key,
-        save_proxies, summary, write_proxy_list_to_file,
+        commit_directory, compare_speed, count_by_protocol, lookup, natural_sort_key, save_proxies,
+        summary, write_proxy_list_to_file,
     };
     use crate::{
         config::tests::{temp_directory, test_config},
-        ipdb::{self, tests::cache},
+        ipdb::{self, IpDbs, tests::cache},
         utils::tests::capture_logs,
     };
 
@@ -697,7 +707,7 @@ mod tests {
             checked(proxy("2.2.2.2", 80), Duration::from_millis(900)),
             checked(proxy("3.3.3.3", 80), Duration::from_millis(100)),
         ];
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
 
         let hosts: Vec<_> = proxies.iter().map(|p| p.proxy.host.as_str()).collect();
         assert_eq!(hosts, ["3.3.3.3", "2.2.2.2", "1.1.1.1"]);
@@ -707,7 +717,7 @@ mod tests {
     #[test]
     fn speed_ties_are_broken_by_identity() {
         let mut proxies = [proxy("2.2.2.2", 80), proxy("1.1.1.1", 8080), proxy("1.1.1.1", 80)];
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
 
         let order: Vec<_> = proxies.iter().map(|p| p.to_compact_string(false)).collect();
         assert_eq!(order, ["1.1.1.1:80", "1.1.1.1:8080", "2.2.2.2:80"]);
@@ -737,19 +747,21 @@ mod tests {
             ..proxy("1.1.1.1", 80)
         };
         let proxies = [checked(with_auth, Duration::from_millis(1_234))];
-        let list = ProxyListJson { proxies: &proxies, asn_db: None, geo_db: None };
+        let list = ProxyListJson { proxies: &proxies, ip_dbs: &IpDbs::default() };
 
         let json = serde_json::to_value(&list).unwrap();
 
+        assert_eq!(json.pointer("/0/url").unwrap(), "http://user:pass@1.1.1.1:80");
         assert_eq!(json.pointer("/0/username").unwrap(), "user");
         assert_eq!(json.pointer("/0/password").unwrap(), "pass");
         assert_eq!(json.pointer("/0/timeout").unwrap(), 1.23_f64);
+        assert!(json.pointer("/0/reliability").unwrap().is_null());
     }
 
     #[test]
     fn without_the_databases_a_proxy_keeps_its_exit_ip() {
         let proxies = exit_at(Ipv4Addr::new(5, 6, 7, 8));
-        let list = ProxyListJson { proxies: &proxies, asn_db: None, geo_db: None };
+        let list = ProxyListJson { proxies: &proxies, ip_dbs: &IpDbs::default() };
 
         let json = serde_json::to_value(&list).unwrap();
 
@@ -1085,7 +1097,7 @@ mod tests {
             password: CompactString::const_new("pass"),
         }));
         let mut proxies = [checked(with_auth, latency), checked(proxy("1.1.1.1", 80), latency)];
-        proxies.sort_unstable_by(compare_timeout);
+        proxies.sort_unstable_by(compare_speed);
 
         let order: Vec<_> = proxies.iter().map(|p| p.proxy.to_compact_string(false)).collect();
         assert_eq!(order, ["1.1.1.1:80", "user:pass@1.1.1.1:80"]);
@@ -1100,10 +1112,10 @@ mod tests {
         let _cache = cache::take().await;
         let path = cache::database_path(ipdb::DbType::Geo).await;
         std::fs::write(path, cache::city_database()).unwrap();
-        let geo_db = ipdb::DbType::Geo.open_mmap().await.unwrap();
+        let geo = Some(Arc::new(ipdb::DbType::Geo.open_mmap().await.unwrap()));
 
         let proxies = exit_at(Ipv4Addr::new(5, 6, 7, 8));
-        let list = ProxyListJson { proxies: &proxies, asn_db: None, geo_db: Some(&geo_db) };
+        let list = ProxyListJson { proxies: &proxies, ip_dbs: &IpDbs { asn: None, geo } };
         let json = serde_json::to_value(&list).unwrap();
 
         assert_eq!(
@@ -1120,7 +1132,7 @@ mod tests {
         let _cache = cache::take().await;
         let path = cache::database_path(ipdb::DbType::Asn).await;
         std::fs::write(path, cache::damaged_database()).unwrap();
-        let asn_db = ipdb::DbType::Asn.open_mmap().await.unwrap();
+        let asn_db = Arc::new(ipdb::DbType::Asn.open_mmap().await.unwrap());
         let logs = capture_logs();
 
         let address = IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8));
@@ -1129,7 +1141,8 @@ mod tests {
         assert!(text.contains("failed to look up 5.6.7.8 in IP database: "), "{text}");
 
         let proxies = exit_at(Ipv4Addr::new(5, 6, 7, 8));
-        let list = ProxyListJson { proxies: &proxies, asn_db: Some(&asn_db), geo_db: None };
+        let list =
+            ProxyListJson { proxies: &proxies, ip_dbs: &IpDbs { asn: Some(asn_db), geo: None } };
         let json = serde_json::to_value(&list).unwrap();
         assert!(json.pointer("/0/asn").unwrap().is_null());
         assert_eq!(json.pointer("/0/exit_ip").unwrap(), "5.6.7.8");

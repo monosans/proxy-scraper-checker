@@ -13,6 +13,8 @@
 # is resolved relative to the working directory, so run it from the repository
 # root.
 
+mode = "once"
+
 debug = false
 
 [output]
@@ -30,6 +32,12 @@ enabled = true
 # peak RSS without passing through the allocator at all.
 include_asn = false
 include_geolocation = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 8833
+proxy_countries = []
 
 [checking]
 # Port 1 is never bound. An IP literal also keeps DNS out of the measurement.

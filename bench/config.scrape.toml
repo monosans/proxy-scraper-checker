@@ -13,6 +13,8 @@
 # is resolved relative to the working directory, so run it from the repository
 # root.
 
+mode = "once"
+
 debug = false
 
 [output]
@@ -28,6 +30,12 @@ enabled = true
 enabled = true
 include_asn = false
 include_geolocation = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 8833
+proxy_countries = []
 
 [checking]
 # Empty = skip checking entirely and output everything scraped.

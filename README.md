@@ -2,9 +2,9 @@
 
 ![The TUI during a run: per-protocol progress, the fastest proxies so far and logs](assets/tui.png)
 
-A proxy scraper and checker written in Rust.
+A proxy scraper, checker and rotating proxy server written in Rust.
 
-It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each one really works, and writes the survivors out with response times, geolocation and network ownership attached.
+It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each one really works, and writes the survivors out with response times, geolocation and network ownership attached. Or it keeps running and gives your programs working proxies: behind [one address that changes proxies by itself](#rotating-proxy), or through [an API](#api).
 
 ## Features
 
@@ -14,6 +14,7 @@ It collects HTTP/SOCKS4/SOCKS5 proxies from any number of sources, verifies each
 - Each working proxy comes with its response time, and with its exit IP when `check_url` returns one. ASN and city-level geolocation are looked up in offline MaxMind databases, so there are no per-proxy API calls.
 - The interactive TUI follows the run through scraping, checking and saving, with per-protocol results, the fastest proxies so far, speed and time left. It rearranges itself for narrow screens, so it also fits a phone held upright. Without a terminal it prints plain logs, with a progress line every 30 seconds of checking, so it also runs under cron and in Docker.
 - Output is JSON with metadata, plus ready-to-paste plain text lists.
+- In [server mode](#server-mode) it's a rotating proxy for HTTP, HTTPS and SOCKS5 clients and a proxy API with Swagger docs. It keeps checking its proxies, looks for new ones, and replaces a proxy that fails before your program notices.
 
 ## Related
 
@@ -417,6 +418,111 @@ The binary lands in `target/release/proxy-scraper-checker` on Linux/macOS, or `t
 
 </details>
 
+## Server mode
+
+By default the program finds working proxies, saves them to files and exits. In server mode it keeps running, keeps the proxies fresh and gives them to your programs.
+
+1. Set `mode = "server"` in `config.toml`. In Docker, skip this step.
+
+2. Start the program as usual. In Docker, start the `server` service from the folder with `compose.yaml`:
+
+   ```bash
+   docker compose build server # on Linux and macOS, add --build-arg UID=$(id -u) --build-arg GID=$(id -g)
+   docker compose up -d server
+   ```
+
+   `docker compose logs -f server` shows what it's doing, and `docker compose stop server` stops it.
+
+3. Try it:
+
+   ```bash
+   curl -x http://127.0.0.1:8833 https://ipv4.icanhazip.com
+   curl http://127.0.0.1:8833/proxy
+   ```
+
+   After the first start, give it a minute to find proxies. Later starts begin with the saved ones, if `output.txt` is on in `config.toml`.
+
+In a terminal, the TUI shows the addresses to connect to, how many proxies work and from which countries, the best of them, how many requests went through and when the sources are read next. Press `q` to stop the server.
+
+![The TUI in server mode: addresses, working proxies by protocol and country, requests, the best proxies and logs](assets/tui-server.png)
+
+The `[server]` section of `config.toml` has the port, the password and the countries to use. The [files in `out`](#output) are brought up to date every 10 minutes and when you stop it. They have every proxy that worked within the last hour.
+
+### Rotating proxy
+
+Enter `127.0.0.1` and port `8833` as an HTTP or SOCKS5 proxy in your browser or program:
+
+```python
+import requests
+
+proxy = "http://127.0.0.1:8833"
+print(requests.get("https://ipv4.icanhazip.com", proxies={"http": proxy, "https": proxy}).text)
+```
+
+- Every new connection goes out through another proxy. With `http://` sites, every request does.
+- To stay with one proxy, use `session` from the table below.
+- If a proxy fails or is slow to answer, the next one takes over by itself.
+- SOCKS4 proxies are the last resort, unless you ask for them with `protocol-socks4`. Most of them can't look up site names, so the computer with the server does it, and its DNS server sees which sites you open. To never use them, ask for `protocol-http` or `protocol-socks5`, or turn off `scraping.socks4` in `config.toml`.
+- `https://` sites stay encrypted all the way, so a proxy can't read or change them. With `http://` sites it can: never send passwords there.
+
+To choose the proxies, put what you want into the username, joined with `-`.
+
+| Part            | Meaning                                                            |
+| --------------- | ------------------------------------------------------------------ |
+| `country-us,gb` | Only these countries, by two-letter code                           |
+| `protocol-http` | Only this protocol: `http`, `socks4` or `socks5`                   |
+| `max_latency-2` | Only proxies that take at most 2 seconds for a whole request       |
+| `session-anna`  | The same proxy every time while it works. The name can be any word |
+
+For example, a proxy from the US or the UK that stays the same:
+
+```bash
+curl -x http://country-us,gb-session-anna@127.0.0.1:8833 https://ipv4.icanhazip.com
+```
+
+If no proxy matches, you get an error, never a proxy from another country.
+
+### API
+
+Open <http://127.0.0.1:8833/docs> to see and try everything in Swagger. The OpenAPI schema is at `/openapi.json`.
+
+| Address        | What you get                                                       |
+| -------------- | ------------------------------------------------------------------ |
+| `/proxy`       | The next proxy as JSON                                             |
+| `/proxies`     | All working proxies as JSON, the best first                        |
+| `/proxy.txt`   | The next proxy as text, such as `socks5://1.2.3.4:1080`            |
+| `/proxies.txt` | All working proxies as text, one per line                          |
+| `/status`      | How many proxies there are, and how long ago the sources were read |
+
+The first four take `country`, `protocol` and `max_latency`, for example `/proxies.txt?country=US,GB&protocol=socks5`.
+
+The JSON has the same fields as [`proxies.json`](#output), network owner and location included.
+
+### How it stays fresh
+
+- Every proxy is checked again after about 30 seconds, and then less and less often, down to about every 10 minutes. When a reliable one fails, the next check is about 30 seconds away again. Checks wait for their turn when `max_concurrent_checks` is low for the number of proxies. Proxies that keep failing are dropped.
+- The sources are read again every hour, or sooner when half of the proxies are gone.
+- Most proxies in public lists never work. One that failed three times in a row is only checked about every sixth time from then on, unless it worked within the last day. That saves about three quarters of the checks, and a restart doesn't forget it.
+- The fastest and most reliable quarter of the proxies takes turns, or 10 if the quarter is smaller.
+- New ASN and geolocation databases are downloaded along with the sources. Every proxy then gets its network owner and location from them.
+
+### Open it to other computers
+
+By default only your computer can connect.
+
+1. Set `password` in `config.toml`. Without one, strangers will find the server and use it.
+2. Set `host = "0.0.0.0"` in `config.toml`. In Docker, remove `127.0.0.1:` from the port in `compose.yaml` instead.
+3. Restart the program. In Docker, run `docker compose up -d --force-recreate server`.
+4. Connect with the password. The username is `any`, or [what you want from the proxy](#rotating-proxy):
+
+   ```bash
+   curl -x http://any:password@192.168.1.10:8833 https://ipv4.icanhazip.com
+   curl -u any:password http://192.168.1.10:8833/proxy
+   ```
+
+> [!WARNING]
+> The password itself travels unencrypted, as with any HTTP or SOCKS5 proxy. Over the internet, connect through a VPN such as Tailscale or WireGuard, or through an SSH tunnel.
+
 ## Verifying downloads
 
 Every archive is built by GitHub Actions from the public source and published by the [CI workflow](.github/workflows/ci.yml) straight from GitHub's runners, never from someone's computer:
@@ -449,6 +555,8 @@ The Docker images are attested the same way, and the prebuilt Docker archives pi
 | `↓`, `PageDown`, `j` | Scroll the logs down                                                  |
 | `End`                | Back to the latest log lines                                          |
 
+The server quits by itself once it has stopped and saved its proxies.
+
 ## Output
 
 ```
@@ -468,12 +576,14 @@ The JSON files hold an array of entries like this one:
 
 ```json
 {
+  "url": "socks5://1.2.3.4:1080",
   "protocol": "socks5",
   "username": null,
   "password": null,
   "host": "1.2.3.4",
   "port": 1080,
   "timeout": 0.42,
+  "reliability": 0.83,
   "exit_ip": "5.6.7.8",
   "asn": {
     "autonomous_system_number": 12345,
@@ -487,11 +597,17 @@ The JSON files hold an array of entries like this one:
 }
 ```
 
-`timeout` is how long the whole request took, in seconds: connection, request and the complete response. That is also what `sort_by_speed` orders by. `exit_ip` is the address the target site actually saw, so comparing it with `host` spots proxies that forward through somewhere else.
+`timeout` is how long the whole request took, in seconds: connection, request and the complete response. That is also what `sort_by_speed` orders by. In server mode, proxies that often fail come after those that rarely do.
+
+`reliability` is how likely the next request is to work, from 0 to 1. Only server mode checks proxies often enough to tell, so after a single run it's `null`.
+
+`exit_ip` is the address the target site actually saw, so comparing it with `host` spots proxies that forward through somewhere else.
 
 `exit_ip`, `asn` and `geolocation` are only filled in when `check_url` returns an IPv4 exit address, so pointing it at an ordinary web page leaves all three `null`. A database that fails to download doesn't stop the run: the copy from an earlier run is used, and without one its field stays `null`. `geolocation` mirrors the GeoLite2 City record (abbreviated above); fields the database has no data for are omitted, and names are English only.
 
 Stopping a run early writes out the working proxies found so far, whether from the [keys](#keys) above or with `Ctrl-C` or `SIGTERM` when there is no TUI. A run that ends with no proxies to write leaves the previous run's files as they were.
+
+`proxies_pretty.json` is replaced last. To do something with every new list, such as publishing it, wait for that file to change: the others are up to date by then, except one that couldn't be saved, which the log tells.
 
 With `sort_by_speed = false` the text files list the same proxies in the same order on every run, so committing them to a repository shows a diff only when the list changed.
 

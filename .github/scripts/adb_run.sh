@@ -39,6 +39,9 @@ adb push bench "${dev}/" > /dev/null
 for port in 18443 18444 $(seq 21000 21599); do
   adb reverse "tcp:${port}" "tcp:${port}" > /dev/null
 done
+# The other way round for the port of bench/config.server.toml, where
+# bench/server_load.py is the client.
+adb forward tcp:18445 tcp:18445 > /dev/null
 # The instrumented builds come out with OSABI GNU in the ELF header, and the
 # x86 images run ARM programs through binfmt_misc entries that match OSABI 0
 # only. Bionic ignores the field, so the copy on the device has it cleared.
@@ -52,16 +55,37 @@ cert="$(on_dev "${SSL_CERT_FILE}")"
 adb shell mkdir -p "${cert%/*}"
 adb push "${SSL_CERT_FILE}" "${cert}" > /dev/null
 
-status=0
-adb shell "cd ${dev} && LLVM_PROFILE_FILE='${dev}/profiles/${LLVM_PROFILE_FILE##*/}'" \
+# adb doesn't pass signals on, and bash only gets to a trap once it isn't
+# waiting for a command in the foreground.
+trap 'adb shell "kill -TERM \$(cat ${dev}/pid)"' TERM
+adb shell "cd ${dev} && echo \$\$ > pid && exec env LLVM_PROFILE_FILE='${dev}/profiles/${LLVM_PROFILE_FILE##*/}'" \
   "PROXY_SCRAPER_CHECKER_CONFIG='${PROXY_SCRAPER_CHECKER_CONFIG}'" \
-  "SSL_CERT_FILE='${cert}' ./exe" || status=$?
+  "SSL_CERT_FILE='${cert}' ./exe" &
+status=0
+wait "$!" || status=$?
+# The signal ends the wait, not the program.
+if ((status > 128)); then
+  status=0
+  wait "$!" || status=$?
+fi
+
+# Pulls from the emulator break off now and then. adb says why on stdout.
+pull() {
+  local log
+  for _ in 1 2 3 4 5; do
+    timeout 60 adb wait-for-device || return
+    log="$(adb pull "$1" "$2" 2>&1)" && return
+    echo "${log}" >&2
+    sleep 2
+  done
+  return 1
+}
 
 profiles="$(dirname "${LLVM_PROFILE_FILE}")"
 mkdir -p "${profiles}"
-adb pull "${dev}/profiles/." "${profiles}" > /dev/null
+pull "${dev}/profiles/." "${profiles}"
 if adb shell test -d "${dev}/out"; then
   mkdir -p out
-  adb pull "${dev}/out/." out > /dev/null
+  pull "${dev}/out/." out
 fi
 exit "${status}"

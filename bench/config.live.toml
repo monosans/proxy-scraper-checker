@@ -8,6 +8,8 @@
 # The settings are config.toml's, except that the GeoIP databases stay off and
 # the timeouts are long enough for QEMU, so every working proxy passes.
 
+mode = "once"
+
 debug = false
 
 [output]
@@ -21,6 +23,12 @@ enabled = true
 enabled = true
 include_asn = false
 include_geolocation = false
+
+[server]
+host = "127.0.0.1"
+password = ""
+port = 8833
+proxy_countries = []
 
 [checking]
 check_url = "https://127.0.0.1:18444/"

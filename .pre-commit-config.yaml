@@ -21,7 +21,7 @@ repos:
           - --fix=lf
       - id: trailing-whitespace
   - repo: https://github.com/tombi-toml/tombi-pre-commit
-    rev: cbfcc3d0a310317bbd60cc1873603fad21e10a3e # frozen: v1.12.10
+    rev: 7712856f7e97dd72e25bb32f2e778b614fee843c # frozen: v1.12.11
     hooks:
       - id: tombi-format
         exclude: ^.*Cargo.lock$
@@ -37,9 +37,9 @@ repos:
         additional_dependencies:
           - oxfmt@0.85.0
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
-    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # frozen: v1.33.1
+    rev: a8821fe59d8acea05adef9c37bbe982230518200 # frozen: v1.34.0
     hooks:
       - id: zizmor
         args:
           - --no-progress
-          - --persona=pedantic
+          - --persona=auditor

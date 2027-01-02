@@ -241,7 +241,9 @@ impl Proxy {
     }
 
     pub fn to_compact_string(&self, include_protocol: bool) -> compact_str::CompactString {
-        let mut buf = String::new();
+        // Enough for nearly all of them: growing takes the lock of glibc's one arena,
+        // and both JSON files are written at the same time.
+        let mut buf = String::with_capacity(64);
         self.write_to(&mut buf, include_protocol);
         buf.into()
     }

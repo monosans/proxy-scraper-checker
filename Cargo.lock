@@ -1707,6 +1707,7 @@ dependencies = [
  "utoipa-axum",
  "utoipa-swagger-ui",
  "webpki-roots",
+ "windows-sys 0.101.0",
  "winresource",
 ]
 

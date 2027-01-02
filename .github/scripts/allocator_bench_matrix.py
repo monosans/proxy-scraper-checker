@@ -114,6 +114,13 @@ MT_ALLOCATORS = {"system", "auto"}
 # - jemalloc with narenas:1,cache_oblivious:false beat glibc on scrape (-7%)
 #   and lost on check (+10-17%). tcache:false on macOS saved 1-5% for up to 16%
 #   more CPU on check.
+#
+# Runs 53224493623, 53227322870 and 53256554776 kept the server running for over
+# an hour with an update every 45 or 300 seconds:
+# - Giving the freed memory back after every save ships on glibc and on Windows
+#   but for arm64 (src/main.rs).
+# - narenas:1,cache_oblivious:false ships on musl too, and dirty_decay_ms:0 on
+#   x86_64 macOS (.cargo/config.toml).
 
 
 # Between-job reproducibility is allocator-dependent, and the auto-vs-system
@@ -159,11 +166,12 @@ MIMALLOC_ENVS = (
 
 
 def jemalloc_envs(var: str, musl: bool) -> str:
-    # musl bakes in dirty_decay_ms:0, glibc keeps jemalloc's 10 s default.
-    # `tuned` is what macOS ships, on top of the immediate return.
-    first = "decay10s:{v}=dirty_decay_ms:10000" if musl else "d0:{v}=dirty_decay_ms:0"
-    tuned = "narenas:1,cache_oblivious:false" + ("" if musl else ",dirty_decay_ms:0")
-    return f"{first};d1s:{{v}}=dirty_decay_ms:1000;tuned:{{v}}={tuned}".format(v=var)
+    # musl bakes in what `tuned` sets, glibc keeps jemalloc's defaults.
+    d1s = f"d1s:{var}=dirty_decay_ms:1000"
+    if musl:
+        return f"decay10s:{var}=dirty_decay_ms:10000;{d1s}"
+    tuned = f"tuned:{var}=narenas:1,cache_oblivious:false,dirty_decay_ms:0"
+    return f"d0:{var}=dirty_decay_ms:0;{d1s};{tuned}"
 
 
 def alloc_envs(platform: str, family: str, allocator: str) -> str:

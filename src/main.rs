@@ -44,7 +44,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // with its own PGO profile. On glibc the system allocator had the lowest peak
 // RSS: jemalloc returning freed pages at once took 0-15% more for at most 6%
 // less CPU (and 10% more on scrape on aarch64), mimalloc without transparent
-// huge pages 10-34% more for no CPU gain. On x86_64 Windows mimalloc took 1-11%
+// huge pages 10-34% more for no CPU gain. Against glibc with
+// release_free_memory, the server took 15% less with jemalloc on x86_64 and 6%
+// more on aarch64, 1-3 MiB. On x86_64 Windows mimalloc took 1-11%
 // more for 2-5% less CPU, within the runners' noise. FreeBSD and NetBSD ship
 // jemalloc as their libc allocator already, and Android ships Scudo (jemalloc
 // on low-memory devices).
@@ -58,6 +60,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // within 9% of mallocng's, against 40% more on scrape without it. On aarch64
 // it's built for 64 KiB pages, so it runs on 16 and 64 KiB page kernels too.
 // The other musl targets weren't measured and keep mallocng.
+//
+// In server mode the other allocators took 2-5 times as much memory on macOS. On
+// musl mallocng took 3-25% less for 4-21% more CPU.
 #[cfg(all(
     feature = "auto-allocator",
     any(
@@ -69,7 +74,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static GLOBAL: tikv_jemallocator_auto::Jemalloc = tikv_jemallocator_auto::Jemalloc;
 
 // Windows on arm64: mimalloc with an immediate purge had 6-13% lower peak RSS
-// than the system heap on check, live and tls and 3% more on scrape.
+// than the system heap on check, live and tls and 3% more on scrape. That's up
+// to 6 MiB, and the server took 3 MiB more with it.
 // aws-lc keeps the C runtime's malloc, since mimalloc can't override it there.
 #[cfg(all(feature = "auto-allocator", windows, target_arch = "aarch64"))]
 #[global_allocator]
@@ -106,6 +112,52 @@ fn tune_glibc_malloc() {
         let _: libc::c_int = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
     }
 }
+
+// What an update frees stays in the heap of the server, in the gaps between what
+// is still in use. With it given back after every save, the RSS between updates
+// was 17 MiB instead of 25 on glibc, and 11 MiB instead of 24 on x86_64 Windows,
+// where it otherwise grows for about a hundred updates. The CPU time was within
+// 2%. jemalloc and mimalloc, as set up here, give it back on their own.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release_free_memory() {
+    // SAFETY: malloc_trim takes no pointers and only returns pages with nothing
+    // allocated in them.
+    #[expect(unsafe_code, reason = "malloc_trim is FFI, sound per the SAFETY note above")]
+    let _: libc::c_int = unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(all(windows, not(target_arch = "aarch64")))]
+fn release_free_memory() {
+    use windows_sys::Win32::System::{
+        Memory::{HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: a null handle stands for every heap of the process, and the pointer
+    // and the size are those of `info`, which is only read. Windows before 8.1
+    // returns an error, which changes nothing.
+    #[expect(unsafe_code, reason = "HeapSetInformation is FFI, sound per the SAFETY note above")]
+    let _: windows_sys::core::BOOL = unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            size_of_val(&info),
+        )
+    };
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_env = "gnu"),
+    all(windows, not(target_arch = "aarch64"))
+)))]
+const fn release_free_memory() {}
 
 type Error = color_eyre::Report;
 type Result<T> = color_eyre::Result<T>;

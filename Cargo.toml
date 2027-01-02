@@ -146,6 +146,12 @@ tokio = { version = "=1.55.1", features = ["test-util"] }
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "=0.2.192"
 
+[target.'cfg(all(windows, not(target_arch = "aarch64")))'.dependencies]
+windows-sys = { version = "=0.101.0", features = [
+  "Win32_System_Memory",
+  "Win32_System_SystemServices",
+] }
+
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
 mimalloc-auto = { package = "mimalloc", version = "=3.7.3", optional = true }
 

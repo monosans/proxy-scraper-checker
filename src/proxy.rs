@@ -187,6 +187,9 @@ impl Proxy {
             .pool_idle_timeout(Duration::ZERO)
             .pool_max_idle_per_host(0)
             .http1_only()
+            // Unpacking isn't covered by the timeout, and a few kilobytes from a
+            // hostile proxy can unpack into gigabytes.
+            .no_decompression()
             .tcp_keepalive(None)
             .tcp_keepalive_interval(None)
             .tcp_keepalive_retries(None)
@@ -291,6 +294,8 @@ mod tests {
 
     const EXIT_IP_REPLY: &str =
         "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n5.6.7.8\n";
+    const NOT_GZIP_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: \
+                                  8\r\nConnection: close\r\n\r\n5.6.7.8\n";
     const FAILED_REPLY: &str =
         "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const STALLED_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n5.6";
@@ -399,6 +404,16 @@ mod tests {
         assert!(request.starts_with("get http://check.test/ http/1.1\r\n"), "{request}");
         // user:pass
         assert!(request.contains("\r\nproxy-authorization: basic dxnlcjpwyxnz\r\n"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_neither_asked_for_compressed_nor_unpacked() {
+        let (address, requests) = serve(vec![NOT_GZIP_REPLY]).await;
+        let (_, exit_ip) = check(address, |_| {}).await.unwrap();
+        assert_eq!(exit_ip, Some(Ipv4Addr::new(5, 6, 7, 8)));
+
+        let request = requests.lock().pop().unwrap().to_ascii_lowercase();
+        assert!(!request.contains("\r\naccept-encoding:"), "{request}");
     }
 
     #[test]

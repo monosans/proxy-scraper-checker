@@ -282,13 +282,10 @@ impl Hash for Proxy {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::ErrorKind,
-        net::{Ipv4Addr, SocketAddr},
-    };
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use compact_str::{CompactString, ToCompactString as _};
-    use tokio::io::AsyncReadExt as _;
+    use tokio::{io::AsyncReadExt as _, net::TcpSocket};
 
     use super::{Duration, MAX_EXIT_IP_BODY, Proxy, ProxyAuth, ProxyType, ProxyTypeSet};
     use crate::{
@@ -425,15 +422,25 @@ mod tests {
         assert!(!request.contains("\r\naccept-encoding:"), "{request}");
     }
 
-    // A connection closed with a reset doesn't keep its local port.
     #[tokio::test]
-    async fn a_finished_check_resets_its_connection() {
+    async fn a_finished_check_frees_its_local_port() {
         let (address, held) = serve_then_stall(KEPT_ALIVE_REPLY).await;
         check(address, |_| {}).await.unwrap();
 
         let mut socket = held.await.unwrap();
-        let error = socket.read(&mut [0_u8; 1]).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        let client = socket.peer_addr().unwrap();
+        // Either the end of the stream or the reset, whichever comes first.
+        drop(socket.read(&mut [0_u8; 1]).await);
+        drop(socket);
+
+        // A port in TIME_WAIT can't be bound for at least 30 seconds.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while TcpSocket::new_v4().unwrap().bind(client).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

@@ -187,13 +187,9 @@ impl Proxy {
             .pool_idle_timeout(Duration::ZERO)
             .pool_max_idle_per_host(0)
             .http1_only()
-            // A compressed reply could unpack without end and take up the CPU
-            // until the timeout.
+            // Unpacking isn't covered by the timeout, and a few kilobytes from a
+            // hostile proxy can unpack into gigabytes.
             .no_decompression()
-            // The reply has been read by the time the connection closes, so a
-            // reset loses nothing and frees the local port at once. Windows and
-            // macOS have only 16384 of them.
-            .tcp_linger(Duration::ZERO)
             .tcp_keepalive(None)
             .tcp_keepalive_interval(None)
             .tcp_keepalive_retries(None)
@@ -285,7 +281,6 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use compact_str::{CompactString, ToCompactString as _};
-    use tokio::{io::AsyncReadExt as _, net::TcpSocket};
 
     use super::{Duration, MAX_EXIT_IP_BODY, Proxy, ProxyAuth, ProxyType, ProxyTypeSet};
     use crate::{
@@ -299,7 +294,6 @@ mod tests {
 
     const EXIT_IP_REPLY: &str =
         "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n5.6.7.8\n";
-    const KEPT_ALIVE_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n5.6.7.8\n";
     const NOT_GZIP_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: \
                                   8\r\nConnection: close\r\n\r\n5.6.7.8\n";
     const FAILED_REPLY: &str =
@@ -420,27 +414,6 @@ mod tests {
 
         let request = requests.lock().pop().unwrap().to_ascii_lowercase();
         assert!(!request.contains("\r\naccept-encoding:"), "{request}");
-    }
-
-    #[tokio::test]
-    async fn a_finished_check_frees_its_local_port() {
-        let (address, held) = serve_then_stall(KEPT_ALIVE_REPLY).await;
-        check(address, |_| {}).await.unwrap();
-
-        let mut socket = held.await.unwrap();
-        let client = socket.peer_addr().unwrap();
-        // Either the end of the stream or the reset, whichever comes first.
-        drop(socket.read(&mut [0_u8; 1]).await);
-        drop(socket);
-
-        // A port in TIME_WAIT can't be bound for at least 30 seconds.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while TcpSocket::new_v4().unwrap().bind(client).is_err() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
     }
 
     #[test]

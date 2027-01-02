@@ -187,6 +187,13 @@ impl Proxy {
             .pool_idle_timeout(Duration::ZERO)
             .pool_max_idle_per_host(0)
             .http1_only()
+            // A compressed reply could unpack without end and take up the CPU
+            // until the timeout.
+            .no_decompression()
+            // The reply has been read by the time the connection closes, so a
+            // reset loses nothing and frees the local port at once. Windows and
+            // macOS have only 16384 of them.
+            .tcp_linger(Duration::ZERO)
             .tcp_keepalive(None)
             .tcp_keepalive_interval(None)
             .tcp_keepalive_retries(None)
@@ -275,9 +282,13 @@ impl Hash for Proxy {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::{
+        io::ErrorKind,
+        net::{Ipv4Addr, SocketAddr},
+    };
 
     use compact_str::{CompactString, ToCompactString as _};
+    use tokio::io::AsyncReadExt as _;
 
     use super::{Duration, MAX_EXIT_IP_BODY, Proxy, ProxyAuth, ProxyType, ProxyTypeSet};
     use crate::{
@@ -291,6 +302,9 @@ mod tests {
 
     const EXIT_IP_REPLY: &str =
         "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n5.6.7.8\n";
+    const KEPT_ALIVE_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n5.6.7.8\n";
+    const NOT_GZIP_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: \
+                                  8\r\nConnection: close\r\n\r\n5.6.7.8\n";
     const FAILED_REPLY: &str =
         "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const STALLED_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n5.6";
@@ -399,6 +413,27 @@ mod tests {
         assert!(request.starts_with("get http://check.test/ http/1.1\r\n"), "{request}");
         // user:pass
         assert!(request.contains("\r\nproxy-authorization: basic dxnlcjpwyxnz\r\n"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_neither_asked_for_compressed_nor_unpacked() {
+        let (address, requests) = serve(vec![NOT_GZIP_REPLY]).await;
+        let (_, exit_ip) = check(address, |_| {}).await.unwrap();
+        assert_eq!(exit_ip, Some(Ipv4Addr::new(5, 6, 7, 8)));
+
+        let request = requests.lock().pop().unwrap().to_ascii_lowercase();
+        assert!(!request.contains("\r\naccept-encoding:"), "{request}");
+    }
+
+    // A connection closed with a reset doesn't keep its local port.
+    #[tokio::test]
+    async fn a_finished_check_resets_its_connection() {
+        let (address, held) = serve_then_stall(KEPT_ALIVE_REPLY).await;
+        check(address, |_| {}).await.unwrap();
+
+        let mut socket = held.await.unwrap();
+        let error = socket.read(&mut [0_u8; 1]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
     }
 
     #[test]
